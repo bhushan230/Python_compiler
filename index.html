@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark light">
+  <meta name="description" content="PyForge — a Python notebook and compiler that runs entirely in your browser. NumPy, pandas, Matplotlib, SciPy and scikit-learn load automatically, with no installs and no server.">
+  <title>PyForge — Python in your browser</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%235b6cff'/%3E%3Cstop offset='.55' stop-color='%237c5cff'/%3E%3Cstop offset='1' stop-color='%2320c9b0'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect x='1' y='1' width='30' height='30' rx='9' fill='url(%23g)'/%3E%3Cpath d='M10.5 11.2 15.4 16l-4.9 4.8' fill='none' stroke='%23fff' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3Cpath d='M16.8 20.8h5.2' fill='none' stroke='%23fff' stroke-width='2.4' stroke-linecap='round'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+  <div id="app" class="app">
+    <header class="topbar" role="banner">
+      <button id="btn-sidebar" class="icon-btn topbar-menu" type="button" data-icon="sidebar" title="Toggle sidebar" aria-label="Toggle sidebar"></button>
+      <a class="brand" href="./" aria-label="PyForge home">
+        <span id="brand-logo" class="brand-logo"></span>
+        <span class="brand-name">PyForge</span>
+      </a>
+      <div class="doc-title-wrap">
+        <input id="doc-title" class="doc-title" type="text" spellcheck="false" autocomplete="off" aria-label="Active file name" placeholder="No file open" disabled>
+        <span id="doc-kind" class="doc-kind"></span>
+      </div>
+      <div class="topbar-actions">
+        <button id="btn-run-all" class="btn btn-primary" type="button" title="Run every code cell in order">
+          <span class="btn-icon" data-icon="runAll"></span><span class="btn-label">Run all</span>
+        </button>
+        <button id="btn-restart" class="btn" type="button" title="Restart the Python runtime and clear all variables">
+          <span class="btn-icon" data-icon="restart"></span><span class="btn-label">Restart</span>
+        </button>
+        <button id="btn-stop" class="btn btn-danger" type="button" title="Stop the running cell" disabled>
+          <span class="btn-icon" data-icon="stop"></span><span class="btn-label">Stop</span>
+        </button>
+        <span class="topbar-sep" aria-hidden="true"></span>
+        <button id="btn-packages" class="btn" type="button" title="Bundled libraries and package installer">
+          <span class="btn-icon" data-icon="packages"></span><span class="btn-label">Packages</span>
+        </button>
+        <button id="btn-save" class="icon-btn" type="button" data-icon="save" title="Save workspace (Ctrl+S)" aria-label="Save workspace"></button>
+        <button id="btn-download" class="icon-btn" type="button" data-icon="download" title="Download the open file" aria-label="Download the open file"></button>
+        <button id="btn-theme" class="icon-btn" type="button" data-icon="moon" title="Switch light / dark theme" aria-label="Switch light or dark theme"></button>
+      </div>
+    </header>
+
+    <div class="workspace">
+      <aside id="sidebar" class="sidebar" aria-label="Files">
+        <div class="sidebar-head">
+          <span class="sidebar-title">Files</span>
+          <div class="sidebar-actions">
+            <button id="btn-new-notebook" class="icon-btn sm" type="button" data-icon="notebookPlus" title="New notebook" aria-label="New notebook"></button>
+            <button id="btn-new-file" class="icon-btn sm" type="button" data-icon="filePlus" title="New text file" aria-label="New text file"></button>
+            <button id="btn-new-folder" class="icon-btn sm" type="button" data-icon="folderPlus" title="New folder" aria-label="New folder"></button>
+            <button id="btn-upload" class="icon-btn sm" type="button" data-icon="upload" title="Upload files (.ipynb, .py, .csv, .json, .txt)" aria-label="Upload files"></button>
+            <input id="file-upload" type="file" multiple hidden accept=".ipynb,.py,.csv,.tsv,.json,.txt,.md,.markdown,.html,.htm,.css,.js,.mjs,.ts,.xml,.yaml,.yml,.toml,.ini,.sh,.sql,.log,.ipynb">
+          </div>
+        </div>
+        <div id="file-tree" class="file-tree" role="tree" aria-label="Workspace files"></div>
+        <div class="sidebar-foot">
+          <span class="sidebar-foot-icon" data-icon="save"></span>
+          <span>Autosaved in this browser</span>
+        </div>
+      </aside>
+      <div id="sidebar-backdrop" class="sidebar-backdrop" aria-hidden="true"></div>
+
+      <main id="main" class="main">
+        <section id="notebook-view" class="notebook-view hidden" aria-label="Notebook">
+          <div class="notebook-toolbar">
+            <div class="nt-group">
+              <button id="btn-add-code" class="btn btn-ghost" type="button" title="Add a Python code cell at the end">
+                <span class="btn-icon" data-icon="plus"></span><span>Code cell</span>
+              </button>
+              <button id="btn-add-markdown" class="btn btn-ghost" type="button" title="Add a Markdown cell at the end">
+                <span class="btn-icon" data-icon="plus"></span><span>Markdown</span>
+              </button>
+            </div>
+            <div class="nt-group">
+              <span id="nb-meta" class="nb-meta"></span>
+              <button id="btn-clear-outputs" class="btn btn-ghost" type="button" title="Clear outputs of every cell">Clear outputs</button>
+              <button id="btn-export-py" class="btn btn-ghost" type="button" title="Export the code cells as a .py script">Export .py</button>
+            </div>
+          </div>
+          <div id="cells" class="cells" aria-label="Notebook cells"></div>
+        </section>
+
+        <section id="file-view" class="file-view hidden" aria-label="File editor">
+          <div class="file-toolbar">
+            <span id="file-view-name" class="file-view-name"></span>
+            <span id="file-view-meta" class="file-view-meta"></span>
+            <span class="spacer"></span>
+            <button id="btn-run-script" class="btn btn-primary hidden" type="button" title="Run this Python script (Ctrl+Enter)">
+              <span class="btn-icon" data-icon="play"></span><span class="btn-label">Run script</span>
+            </button>
+          </div>
+          <div id="file-editor" class="file-editor"></div>
+          <div id="script-output" class="script-output hidden">
+            <div class="script-output-head">
+              <span class="script-output-title"><span class="btn-icon" data-icon="terminal"></span> Script output</span>
+              <button id="btn-script-output-close" class="icon-btn sm" type="button" data-icon="x" title="Hide output" aria-label="Hide output"></button>
+            </div>
+            <div id="script-output-body" class="script-output-body"></div>
+          </div>
+        </section>
+
+        <section id="empty-view" class="empty-view hidden">
+          <div class="empty-card">
+            <span id="empty-logo" class="empty-logo"></span>
+            <h2>No file open</h2>
+            <p>Create a notebook or pick a file from the sidebar to start writing Python.</p>
+            <button id="btn-empty-new" class="btn btn-primary" type="button">
+              <span class="btn-icon" data-icon="notebookPlus"></span><span>New notebook</span>
+            </button>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <footer class="statusbar" role="status" aria-live="polite">
+      <div class="status-left">
+        <span id="status-dot" class="status-dot dot-booting" aria-hidden="true"></span>
+        <span id="status-text" class="status-text">Starting PyForge…</span>
+      </div>
+      <div class="status-right">
+        <span id="save-status" class="save-status"></span>
+        <span class="status-sep" aria-hidden="true"></span>
+        <span id="runtime-info" class="runtime-info">Python runtime loading</span>
+      </div>
+    </footer>
+  </div>
+
+  <!-- Packages modal -->
+  <div id="modal-packages" class="modal-backdrop hidden" role="presentation">
+    <div class="modal modal-lg" role="dialog" aria-modal="true" aria-labelledby="pkg-title">
+      <div class="modal-head">
+        <div>
+          <h2 id="pkg-title">Packages &amp; libraries</h2>
+          <p class="modal-sub">Everything runs inside this tab. Bundled libraries load the first time you import them; pure-Python packages install from PyPI with micropip.</p>
+        </div>
+        <button class="icon-btn" type="button" data-close-modal="modal-packages" data-icon="x" title="Close" aria-label="Close packages"></button>
+      </div>
+      <div class="modal-body">
+        <div class="pkg-install-row">
+          <input id="pkg-input" class="text-input" type="text" spellcheck="false" autocomplete="off" placeholder="Install from PyPI — e.g. requests, beautifulsoup4, python-dotenv" aria-label="Package names">
+          <button id="btn-pkg-install" class="btn btn-primary" type="button">Install</button>
+        </div>
+        <div id="pkg-install-result" class="pkg-result hidden" role="status"></div>
+
+        <h3 class="pkg-h">Bundled — load automatically on import</h3>
+        <div id="pkg-quick" class="pkg-grid"></div>
+
+        <div class="pkg-head-row">
+          <h3 class="pkg-h">Installed in this session</h3>
+          <button id="btn-pkg-refresh" class="btn btn-ghost btn-sm" type="button">
+            <span class="btn-icon" data-icon="restart"></span><span>Refresh</span>
+          </button>
+        </div>
+        <div id="pkg-installed" class="pkg-installed">Loading package list…</div>
+
+        <h3 class="pkg-h">Can't run in a browser</h3>
+        <div id="pkg-blocked" class="pkg-blocked"></div>
+        <p class="pkg-note">Packages with native C, C++ or Rust extensions (TensorFlow, PyTorch, OpenCV, XGBoost, and similar) have no WebAssembly build, so they cannot run in the browser. In a notebook, importing one prints a plain explanation of why and what to use instead.</p>
+      </div>
+    </div>
+  </div>
+
+  <!-- Prompt / confirm dialog -->
+  <div id="modal-dialog" class="modal-backdrop hidden" role="presentation">
+    <div class="modal modal-sm" role="dialog" aria-modal="true" aria-labelledby="dialog-title">
+      <h2 id="dialog-title" class="dialog-title"></h2>
+      <p id="dialog-message" class="dialog-message hidden"></p>
+      <label id="dialog-label" class="dialog-label hidden">
+        <span id="dialog-label-text"></span>
+        <input id="dialog-input" class="text-input" type="text" spellcheck="false" autocomplete="off">
+      </label>
+      <div id="dialog-error" class="dialog-error hidden"></div>
+      <div class="modal-actions">
+        <button id="dialog-cancel" class="btn" type="button">Cancel</button>
+        <button id="dialog-confirm" class="btn btn-primary" type="button">OK</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toasts" class="toasts" aria-live="polite" aria-atomic="false"></div>
+
+  <!-- Cross-origin isolation on static hosts (GitHub Pages): enables SharedArrayBuffer so input() works. Skipped when the server already sends COOP/COEP. -->
+  <script>
+    (function () {
+      if (window.crossOriginIsolated !== false || !window.isSecureContext) return;
+      if (!('serviceWorker' in navigator)) return;
+      var reloaded = false;
+      navigator.serviceWorker.addEventListener('controllerchange', function () {
+        if (reloaded) return;
+        reloaded = true;
+        window.location.reload();
+      });
+      navigator.serviceWorker.register('coi-serviceworker.js').catch(function () {});
+    })();
+  </script>
+  <script src="runtime-config.js" onerror="void 0"></script>
+  <script src="vendor/monaco/vs/loader.js"></script>
+  <script type="module" src="js/app.js"></script>
+  <noscript>
+    <div style="padding:24px;font-family:system-ui,sans-serif">PyForge needs JavaScript to run Python in your browser.</div>
+  </noscript>
+</body>
+</html>
