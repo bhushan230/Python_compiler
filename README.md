@@ -32,9 +32,9 @@ Open <http://localhost:8080/>. If port 8080 is busy, pick another:
 PORT=8090 node serve.mjs
 ```
 
-`serve.mjs` is a tiny static server that sends the `Cross-Origin-Opener-Policy` and `Cross-Origin-Embedder-Policy` headers needed for `SharedArrayBuffer` (which powers `input()`) and exposes `/runtime-config.js` pointing at the vendored Pyodide build.
+`serve.mjs` is a tiny static server that sends the `Cross-Origin-Opener-Policy` and `Cross-Origin-Embedder-Policy` headers needed for `SharedArrayBuffer` (which powers `input()`) and serves `/runtime-config.js` pointing at the vendored Pyodide build.
 
-If `vendor/pyodide/v0.29.5/full` is absent, the app falls back to the Pyodide CDN at `https://cdn.jsdelivr.net/pyodide/v0.29.5/full/`.
+`runtime-config.js` in the repo points at the same vendored Pyodide copy, so static hosts such as GitHub Pages serve the runtime from the same origin. If `vendor/pyodide/v0.29.5/full` is removed, delete the override in `runtime-config.js` (or point it at another URL) to fall back to the Pyodide CDN at `https://cdn.jsdelivr.net/pyodide/v0.29.5/full/`.
 
 ## How it works
 
@@ -70,7 +70,7 @@ The whole folder is a static site. On GitHub Pages, upload the repository and en
 
 Because GitHub Pages does not send COOP/COEP headers, `index.html` registers `coi-serviceworker.js` when the page is not already cross-origin isolated. The service worker re-serves responses with the required headers and reloads once, enabling `SharedArrayBuffer` and `input()`.
 
-When hosted without the vendored runtime, the app loads Pyodide from jsDelivr by default (`js/config.js` → `CONFIG.pyodideBaseUrl`). Monaco is loaded from the vendored copy under `vendor/monaco`, so keep `vendor/` in the deployment.
+The deployed site at <https://bhushan230.github.io/Python_compiler/> serves Pyodide and Monaco from the vendored `vendor/` tree, so keep `vendor/` and `runtime-config.js` in the deployment. `js/config.js` → `CONFIG.pyodideBaseUrl` keeps the jsDelivr CDN URL as the code-level default if no runtime config is present.
 
 ## Tests
 
