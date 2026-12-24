@@ -71,27 +71,135 @@ function closeLightbox() {
   }
 }
 
+const lightboxState = { scale: 1, x: 0, y: 0 };
+
+function applyLightboxTransform() {
+  if (!lightbox) return;
+  const img = lightbox.querySelector('.lightbox-img');
+  const label = lightbox.querySelector('.lightbox-zoom-label');
+  if (img) img.style.transform = `translate(${lightboxState.x}px, ${lightboxState.y}px) scale(${lightboxState.scale})`;
+  if (label) label.textContent = `${Math.round(lightboxState.scale * 100)}%`;
+}
+
+function resetLightboxView() {
+  lightboxState.scale = 1;
+  lightboxState.x = 0;
+  lightboxState.y = 0;
+  applyLightboxTransform();
+}
+
+function zoomLightbox(factor) {
+  lightboxState.scale = Math.min(8, Math.max(0.2, lightboxState.scale * factor));
+  if (lightboxState.scale <= 1) {
+    if (lightboxState.scale === 1) {
+      lightboxState.x = 0;
+      lightboxState.y = 0;
+    }
+  }
+  applyLightboxTransform();
+}
+
 function onLightboxKey(event) {
-  if (event.key === 'Escape') closeLightbox();
+  if (event.key === 'Escape') {
+    closeLightbox();
+  } else if (event.key === '+' || event.key === '=') {
+    event.preventDefault();
+    zoomLightbox(1.25);
+  } else if (event.key === '-' || event.key === '_') {
+    event.preventDefault();
+    zoomLightbox(0.8);
+  } else if (event.key === '0') {
+    event.preventDefault();
+    resetLightboxView();
+  }
 }
 
 export function openLightbox(src, alt = '') {
   closeLightbox();
+  lightboxState.scale = 1;
+  lightboxState.x = 0;
+  lightboxState.y = 0;
   const wrap = document.createElement('div');
   wrap.className = 'lightbox';
   wrap.setAttribute('role', 'dialog');
   wrap.setAttribute('aria-modal', 'true');
   wrap.setAttribute('aria-label', alt || 'Image preview');
+  const stage = document.createElement('div');
+  stage.className = 'lightbox-stage';
   const img = document.createElement('img');
+  img.className = 'lightbox-img';
   img.src = src;
   img.alt = alt;
-  wrap.appendChild(img);
+  img.draggable = false;
+  stage.appendChild(img);
+
+  const toolbar = document.createElement('div');
+  toolbar.className = 'lightbox-toolbar';
+  const mkBtn = (cls, label, text) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `lightbox-tool ${cls}`;
+    btn.setAttribute('aria-label', label);
+    btn.title = label;
+    btn.textContent = text;
+    return btn;
+  };
+  const zoomOut = mkBtn('lightbox-zoom-out', 'Zoom out', '−');
+  const zoomLabel = document.createElement('span');
+  zoomLabel.className = 'lightbox-zoom-label';
+  zoomLabel.textContent = '100%';
+  const zoomIn = mkBtn('lightbox-zoom-in', 'Zoom in', '+');
+  const reset = mkBtn('lightbox-reset', 'Reset zoom', '1:1');
+  const download = document.createElement('a');
+  download.className = 'lightbox-tool lightbox-download';
+  download.href = src;
+  download.download = (alt || 'plot').replace(/[^\w.-]+/g, '_').slice(0, 40) + '.png';
+  download.title = 'Download image';
+  download.setAttribute('aria-label', 'Download image');
+  download.textContent = '↓';
   const close = document.createElement('button');
   close.type = 'button';
   close.className = 'lightbox-close';
   close.setAttribute('aria-label', 'Close image preview');
   close.textContent = '×';
-  wrap.appendChild(close);
+  toolbar.append(zoomOut, zoomLabel, zoomIn, reset, download, close);
+  wrap.append(stage, toolbar);
+
+  zoomOut.addEventListener('click', (e) => { e.stopPropagation(); zoomLightbox(0.8); });
+  zoomIn.addEventListener('click', (e) => { e.stopPropagation(); zoomLightbox(1.25); });
+  reset.addEventListener('click', (e) => { e.stopPropagation(); resetLightboxView(); });
+
+  let dragging = false;
+  let startX = 0;
+  let startY = 0;
+  stage.addEventListener('pointerdown', (event) => {
+    dragging = true;
+    startX = event.clientX - lightboxState.x;
+    startY = event.clientY - lightboxState.y;
+    stage.classList.add('dragging');
+    try { stage.setPointerCapture(event.pointerId); } catch (err) { /* ignore */ }
+  });
+  stage.addEventListener('pointermove', (event) => {
+    if (!dragging) return;
+    lightboxState.x = event.clientX - startX;
+    lightboxState.y = event.clientY - startY;
+    applyLightboxTransform();
+  });
+  const endDrag = () => {
+    dragging = false;
+    stage.classList.remove('dragging');
+  };
+  stage.addEventListener('pointerup', endDrag);
+  stage.addEventListener('pointercancel', endDrag);
+  stage.addEventListener('wheel', (event) => {
+    event.preventDefault();
+    zoomLightbox(event.deltaY < 0 ? 1.15 : 0.87);
+  }, { passive: false });
+  stage.addEventListener('dblclick', (event) => {
+    event.preventDefault();
+    resetLightboxView();
+  });
+
   wrap.addEventListener('click', (event) => {
     if (event.target === wrap || event.target === close) closeLightbox();
   });
@@ -203,12 +311,28 @@ export function createOutputElement(output) {
     const text = lines.length
       ? lines.map((line) => stripAnsi(String(line))).join('\n')
       : `${output.ename || 'Error'}: ${output.evalue || ''}`;
-    pre.textContent = text;
+    pre.innerHTML = linkifyTraceback(text);
     div.appendChild(pre);
     return div;
   }
 
   return null;
+}
+
+// Wraps `File "name", line N` fragments in clickable spans while keeping the
+// exact text content intact.
+function linkifyTraceback(text) {
+  const lines = String(text).split('\n');
+  const pattern = /File "([^"]+)", line (\d+)/;
+  return lines.map((line) => {
+    const match = line.match(pattern);
+    if (!match) return escapeHtml(line);
+    const before = line.slice(0, match.index);
+    const after = line.slice(match.index + match[0].length);
+    const file = match[1];
+    const lineno = match[2];
+    return `${escapeHtml(before)}<span class="traceback-jump" role="link" tabindex="0" data-file="${escapeHtml(file)}" data-line="${escapeHtml(lineno)}" title="Jump to source">${escapeHtml(match[0])}</span>${escapeHtml(after)}`;
+  }).join('\n');
 }
 
 export function renderOutputs(container, outputs) {

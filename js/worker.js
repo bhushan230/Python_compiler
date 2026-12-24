@@ -338,6 +338,21 @@ function handleList(m) {
   post({ type: 'packages', id: m.id, packages });
 }
 
+function handleInspect(m) {
+  let items = [];
+  try {
+    if (userNs && pf) {
+      pyodide.globals.set('__pf_inspect_ns', userNs);
+      const raw = pyodide.runPython('import _pyforge\n_pyforge.inspect_namespace(__pf_inspect_ns)');
+      pyodide.globals.delete('__pf_inspect_ns');
+      items = JSON.parse(raw);
+    }
+  } catch (err) {
+    items = [];
+  }
+  post({ type: 'inspect-result', id: m.id, items });
+}
+
 self.onmessage = async (event) => {
   const message = event.data || {};
   try {
@@ -349,6 +364,8 @@ self.onmessage = async (event) => {
       await handleInstall(message);
     } else if (message.type === 'list') {
       handleList(message);
+    } else if (message.type === 'inspect') {
+      handleInspect(message);
     }
   } catch (err) {
     post({

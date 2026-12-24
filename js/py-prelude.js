@@ -572,6 +572,56 @@ def list_packages():
     return json.dumps(items)
 
 
+def inspect_namespace(ns):
+    items = []
+    try:
+        keys = sorted(k for k in ns.keys() if isinstance(k, str) and not k.startswith("_"))
+    except Exception:
+        return "[]"
+    for key in keys[:200]:
+        try:
+            val = ns.get(key)
+        except Exception:
+            continue
+        try:
+            cls = type(val)
+            type_name = cls.__name__
+            module = getattr(cls, "__module__", "") or ""
+        except Exception:
+            type_name = "object"
+            module = ""
+        try:
+            rep = repr(val)
+        except Exception:
+            rep = "<unrepresentable>"
+        if len(rep) > 160:
+            rep = rep[:157] + "..."
+        size = ""
+        try:
+            shape = getattr(val, "shape", None)
+            if shape is not None:
+                size = "x".join(str(int(d)) for d in tuple(shape))
+            elif hasattr(val, "keys") and hasattr(val, "__len__"):
+                size = str(len(val)) + " keys"
+            elif isinstance(val, (str, bytes, bytearray)):
+                size = str(len(val))
+            elif hasattr(val, "__len__"):
+                try:
+                    size = str(len(val))
+                except Exception:
+                    size = ""
+        except Exception:
+            size = ""
+        items.append({
+            "name": key,
+            "type": type_name,
+            "module": module,
+            "repr": rep,
+            "size": size,
+        })
+    return json.dumps(items, ensure_ascii=False)
+
+
 def _safe_rel(rel):
     rel = str(rel).replace("\\", "/")
     norm = os.path.normpath(rel)

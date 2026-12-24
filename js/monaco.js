@@ -1,5 +1,7 @@
 // Monaco loader, themes, Python completions and editor factories.
 
+import { TEMPLATES, findTemplateForLine, expandTemplateText } from './templates.js';
+
 export const MONACO_FONT = "'JetBrains Mono', 'Fira Code', 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace";
 export const EDITOR_THEME = { dark: 'pyforge-dark', light: 'pyforge-light' };
 
@@ -217,6 +219,107 @@ function setupMonaco(monaco) {
       })) };
     },
   });
+
+  registerTemplateCompletions(monaco);
+}
+
+// ---- "!" template expansion -------------------------------------------------
+
+const TEMPLATE_LANGUAGES = ['python', 'html', 'css', 'javascript', 'typescript', 'markdown', 'plaintext'];
+
+function registerTemplateCompletions(monaco) {
+  for (const language of TEMPLATE_LANGUAGES) {
+    monaco.languages.registerCompletionItemProvider(language, {
+      triggerCharacters: ['!'],
+      provideCompletionItems(model, position) {
+        const before = model.getLineContent(position.lineNumber).slice(0, position.column - 1);
+        const match = before.match(/^(\s*)(![A-Za-z0-9]*)$/);
+        if (!match) return { suggestions: [] };
+        const typed = match[2].toLowerCase();
+        const startColumn = match[1].length + 1;
+        const range = new monaco.Range(position.lineNumber, startColumn, position.lineNumber, position.column);
+        const suggestions = [];
+        for (const template of TEMPLATES) {
+          for (const trigger of template.triggers) {
+            if (!trigger.startsWith(typed)) continue;
+            suggestions.push({
+              label: trigger,
+              kind: monaco.languages.CompletionItemKind.Snippet,
+              detail: template.title,
+              documentation: `${template.description} Press Enter on the trigger line to expand it.`,
+              insertText: template.code,
+              filterText: trigger,
+              sortText: trigger === '!' ? '0' : `1_${trigger}`,
+              range,
+            });
+          }
+        }
+        return { suggestions };
+      },
+    });
+  }
+}
+
+// Replaces the current trigger line (`!`, `!css`, `!py`, ...) with its
+// boilerplate. Returns true when an expansion happened.
+export function tryExpandTemplate(editor) {
+  const monaco = window.monaco;
+  if (!monaco || !editor) return false;
+  let model;
+  let position;
+  try {
+    model = editor.getModel();
+    position = editor.getPosition();
+  } catch (err) {
+    return false;
+  }
+  if (!model || !position) return false;
+  const lineText = model.getLineContent(position.lineNumber);
+  const template = findTemplateForLine(lineText);
+  if (!template) return false;
+  const result = expandTemplateText(model.getValue(), position.lineNumber, template);
+  if (!result) return false;
+  editor.pushUndoStop();
+  editor.executeEdits('pyforge-template', [{
+    range: model.getFullModelRange(),
+    text: result.text,
+    forceMoveMarkers: true,
+  }]);
+  const endPosition = { lineNumber: result.cursorLine, column: result.cursorColumn };
+  editor.setPosition(endPosition);
+  try {
+    editor.revealPositionInCenterIfOutsideViewport(endPosition);
+  } catch (err) {
+    /* ignore */
+  }
+  editor.pushUndoStop();
+  if (typeof editor.focus === 'function') editor.focus();
+  return true;
+}
+
+// Capture-phase Enter handler: Monaco never sees the Enter when a trigger line
+// is expanded, so no stray newline is inserted.
+function bindTemplateEntry(editor, container) {
+  if (!container) return;
+  container.addEventListener('keydown', (event) => {
+    if (event.key !== 'Enter' || event.shiftKey || event.ctrlKey || event.altKey || event.metaKey || event.isComposing) return;
+    if (event.defaultPrevented) return;
+    if (typeof editor.hasTextFocus === 'function' && !editor.hasTextFocus()) return;
+    let model;
+    let position;
+    try {
+      model = editor.getModel();
+      position = editor.getPosition();
+    } catch (err) {
+      return;
+    }
+    if (!model || !position) return;
+    if (!findTemplateForLine(model.getLineContent(position.lineNumber))) return;
+    if (tryExpandTemplate(editor)) {
+      event.preventDefault();
+      event.stopPropagation();
+    }
+  }, true);
 }
 
 function baseOptions(language, extra = {}) {
@@ -264,7 +367,7 @@ function baseOptions(language, extra = {}) {
 }
 
 // Editor for notebook cells: grows to fit content, no scrollbars of its own.
-export function createCellEditor(container, { value = '', language = 'python', readOnly = false, ariaLabel = 'Code cell', onRun = null, onSave = null, onFocus = null } = {}) {
+export function createCellEditor(container, { value = '', language = 'python', readOnly = false, ariaLabel = 'Code cell', onFocus = null } = {}) {
   const monaco = window.monaco;
   if (!monaco) throw new Error('Monaco is not loaded.');
   const editor = monaco.editor.create(container, baseOptions(language, {
@@ -287,14 +390,10 @@ export function createCellEditor(container, { value = '', language = 'python', r
   editor.onDidContentSizeChange(resize);
   resize();
 
-  if (onRun) {
-    editor.addCommand(monaco.KeyMod.Shift | monaco.KeyCode.Enter, () => onRun('advance'));
-    editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter, () => onRun('stay'));
-    editor.addCommand(monaco.KeyMod.Alt | monaco.KeyCode.Enter, () => onRun('insert'));
-  }
-  if (onSave) {
-    editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => onSave());
-  }
+  // Shift/Ctrl/Alt+Enter are handled once, centrally, in app.js. Per-editor
+  // addCommand registrations collide across multiple standalone editors
+  // (the last created editor wins), which ran the wrong cell.
+  if (language !== 'markdown') bindTemplateEntry(editor, container);
   if (onFocus) editor.onDidFocusEditorText(() => onFocus());
   editor.onDidFocusEditorWidget(() => {
     container.classList.add('focused');
@@ -317,9 +416,13 @@ export function createFileEditor(container, { value = '', language = 'plaintext'
     scrollbar: { vertical: 'auto', horizontal: 'auto', alwaysConsumeMouseWheel: false, handleMouseWheel: true, useShadows: false, verticalScrollbarSize: 10, horizontalScrollbarSize: 10 },
     cursorWidth: 2,
   }));
+  bindTemplateEntry(editor, container);
   if (onSave) editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => onSave());
   if (onRun) {
-    editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter, () => onRun());
+    editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter, () => {
+      if (tryExpandTemplate(editor)) return;
+      onRun();
+    });
   }
   return editor;
 }

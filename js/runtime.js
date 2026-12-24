@@ -207,6 +207,15 @@ export class RuntimeClient {
     });
   }
 
+  inspect() {
+    return new Promise((resolve) => {
+      if (this.state === 'idle') this.start();
+      if (this.state === 'error' || !this.workerReady) return resolve([]);
+      this.queue.push({ kind: 'inspect', resolve });
+      this.pump();
+    });
+  }
+
   pump() {
     if (this.busy || !this.workerReady || !this.worker) return;
     const job = this.queue.shift();
@@ -244,6 +253,8 @@ export class RuntimeClient {
       this.worker.postMessage({ type: 'install', id, specs: job.specs });
     } else if (job.kind === 'list') {
       this.worker.postMessage({ type: 'list', id });
+    } else if (job.kind === 'inspect') {
+      this.worker.postMessage({ type: 'inspect', id });
     }
   }
 
@@ -320,6 +331,17 @@ export class RuntimeClient {
         this.current = null;
         if (job && job.kind === 'list') {
           job.resolve?.(message.packages || []);
+        }
+        this.pump();
+        break;
+      }
+
+      case 'inspect-result': {
+        const job = this.current;
+        this.busy = false;
+        this.current = null;
+        if (job && job.kind === 'inspect') {
+          job.resolve?.(Array.isArray(message.items) ? message.items : []);
         }
         this.pump();
         break;

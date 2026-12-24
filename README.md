@@ -7,7 +7,18 @@ Everything runs locally in the browser tab. Workspace files, settings and theme 
 ## Features
 
 - **Real Python in the browser** — Pyodide 0.29.5 / CPython 3.13.2, running in a Web Worker so the UI never freezes.
-- **Notebook cells** — code and Markdown cells, Shift+Enter to run, add/move/delete cells, execution counts, rich outputs (text, stderr, HTML tables, Matplotlib PNG plots, error tracebacks).
+- **Notebook cells** — code and Markdown cells, Shift+Enter runs only the selected cell, Ctrl+Enter runs without advancing, Alt+Enter runs and inserts a cell below; add/move/duplicate/split/merge/delete cells, run above/below, execution counts, rich outputs (text, stderr, HTML tables, Matplotlib PNG plots, clickable traceback line jumps).
+- **Run controls on notebooks** — every notebook row in the file tree has a play button, plus a primary **Run notebook** button in the notebook toolbar and **Restart & run**.
+- **`!` code templates** — type `!` (or `!html`, `!css`, `!js`, `!py`, `!md`, `!readme`, `!plot`, `!df`, `!table`, `!form`, `!fetch`, `!page`) on a line and press Enter to expand a starter template; bare `!` gives a full HTML5 boilerplate.
+- **Command palette & shortcuts** — Ctrl+K palette for files and every command, Ctrl+Shift+H shortcut reference, Ctrl+Shift+F workspace search, Ctrl+Shift+E variable inspector, Ctrl+Shift+L live preview, Ctrl+Shift+G GitHub push.
+- **Code snippets** — searchable snippet library inserts ready-made code cells.
+- **Python REPL** — shared namespace with notebook cells, supports `input()` and output history.
+- **Variable inspector** — lists current runtime variables with types and previews.
+- **Workspace tools** — ZIP backup/restore, drag-and-drop uploads, whole-folder upload and local folder open, sortable/filterable/paginated CSV & HTML tables, multi-tab sync.
+- **Share & export** — compressed `#share=` links import notebooks/files into another tab, and notebooks export as standalone HTML or `.py`.
+- **Live preview server** — serves workspace HTML/CSS/JS in an iframe through a dedicated service worker scope with automatic refresh on save, plus inline fallback.
+- **GitHub push** — connect with a token/repo/branch/prefix, pick a single file, folder or full workspace, and confirm an explicit per-push permission prompt (summary + checkbox) before anything is sent. Pushes commit through the Git Data API and can create a missing branch from the default branch; it never pushes automatically.
+- **PWA & offline** — installable web app with manifest/icons, service worker shell cache, boot progress bar, and COOP/COEP isolation on static hosts.
 - **`input()` in cells** — an inline prompt appears under the cell while the runtime waits.
 - **Stop and Restart** — Stop interrupts pure-Python loops immediately and falls back to restarting the worker for native blocking calls (`time.sleep`, etc.). Restart resets the interpreter state.
 - **Bundled scientific stack** — NumPy, pandas, Matplotlib, SciPy, scikit-learn, SymPy, statsmodels, Pillow and micropip are bundled and load automatically on first import.
@@ -52,9 +63,24 @@ PORT=8090 node serve.mjs
 | `js/render.js` | Markdown and output rendering, DOMPurify sanitisation |
 | `js/config.js` | Pinned versions, limits, blocked-library catalogue, Pyodide URL resolution |
 | `js/icons.js` | Inline SVG icons |
+| `js/zip.js` | ZIP writer/reader for workspace backups |
+| `js/csv.js` | CSV/TSV parsing and preview helpers |
+| `js/table.js` | Sortable, filterable, paginated table enhancement |
+| `js/share.js` | Compressed share-link payload encode/decode |
+| `js/backup.js` | Workspace ⇄ ZIP entry conversion |
+| `js/github.js` | GitHub Git Data API client and push-plan builder |
+| `js/live-server.js` | Live preview service-worker publish/rewrite helpers |
+| `js/snippets.js` | Snippet library data and filtering |
+| `js/export-html.js` | Standalone HTML notebook export |
+| `js/templates.js` | `!` template definitions and line-trigger expansion |
+| `sw.js` | App-shell service worker: offline cache + COOP/COEP re-wrapping |
+| `__live__/sw.js` | Live preview service worker (scope `__live__/`) |
+| `manifest.webmanifest` | PWA manifest |
 | `serve.mjs` | Local static server with COOP/COEP headers and runtime config |
 | `coi-serviceworker.js` | Registers a service worker that adds COOP/COEP on static hosts (GitHub Pages) |
 | `tests/unit.test.mjs` | Node test suite for workspace, ipynb and config logic |
+| `tests/features.test.mjs` | Node tests for ZIP, CSV, share, GitHub, backup, snippets, templates and more |
+| `tests/templates.test.mjs` | Node tests for `!` template triggers and expansion |
 
 ### Runtime behaviour
 
@@ -80,6 +106,6 @@ Unit tests (Node's built-in test runner, no dependencies):
 node --test tests/
 ```
 
-The suite covers workspace tree/path helpers (including the root-path regression), filename sanitisation, workspace normalisation, blocked-library messages, `.ipynb` import/export and `.py` export.
+The suite covers workspace tree/path helpers (including the root-path regression), filename sanitisation, workspace normalisation, blocked-library messages, `.ipynb` import/export, `.py` export, ZIP backup/restore, CSV parsing, table enhancements, share links, GitHub push planning, snippets, templates and HTML export.
 
-End-to-end checks were run with Playwright against a local server: initial boot and Welcome notebook (pandas table, Matplotlib plot, scikit-learn, `input()`, blocked TensorFlow message), Stop/Restart, `%pip install` and the Packages panel, file creation/edit/rename/delete/upload/download, Python-created file sync, Markdown cells, persistence across reload, mobile/tablet layouts, light/dark themes, and `coi-serviceworker.js` isolation on a plain static server without COOP/COEP headers.
+End-to-end checks were run with Playwright against a local server: initial boot and Welcome notebook (pandas table, Matplotlib plot, scikit-learn, `input()`, blocked TensorFlow message), Stop/Restart, `%pip install` and the Packages panel, file creation/edit/rename/delete/upload/download, Python-created file sync, Markdown cells, persistence across reload, mobile/tablet layouts, light/dark themes, `coi-serviceworker.js` isolation, PWA offline reload, `!` templates, Shift+Enter selected-cell-only execution, snippets, variable inspector, REPL, CSV table sorting/filtering, plot lightbox zoom, HTML export, share-link import, ZIP backup/restore, folder upload and drag-drop, workspace search, multi-tab sync, live preview with auto-reload, mocked GitHub pushes with permission gating and branch creation, and offline service-worker reload while cross-origin isolated.

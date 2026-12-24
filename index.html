@@ -4,8 +4,11 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="color-scheme" content="dark light">
+  <meta name="theme-color" content="#0d111a">
   <meta name="description" content="PyForge — a Python notebook and compiler that runs entirely in your browser. NumPy, pandas, Matplotlib, SciPy and scikit-learn load automatically, with no installs and no server.">
   <title>PyForge — Python in your browser</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="apple-touch-icon" href="icons/icon-192.png">
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%235b6cff'/%3E%3Cstop offset='.55' stop-color='%237c5cff'/%3E%3Cstop offset='1' stop-color='%2320c9b0'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect x='1' y='1' width='30' height='30' rx='9' fill='url(%23g)'/%3E%3Cpath d='M10.5 11.2 15.4 16l-4.9 4.8' fill='none' stroke='%23fff' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3Cpath d='M16.8 20.8h5.2' fill='none' stroke='%23fff' stroke-width='2.4' stroke-linecap='round'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="css/style.css">
 </head>
@@ -35,9 +38,30 @@
         <button id="btn-packages" class="btn" type="button" title="Bundled libraries and package installer">
           <span class="btn-icon" data-icon="packages"></span><span class="btn-label">Packages</span>
         </button>
+        <button id="btn-live" class="icon-btn topbar-extra" type="button" data-icon="live" title="Live preview server (Ctrl+Shift+L)" aria-label="Live preview"></button>
+        <button id="btn-github" class="icon-btn topbar-extra" type="button" data-icon="github" title="Push to GitHub (Ctrl+Shift+G)" aria-label="Push to GitHub"></button>
+        <button id="btn-palette" class="icon-btn topbar-extra" type="button" data-icon="command" title="Command palette (Ctrl+K)" aria-label="Command palette"></button>
         <button id="btn-save" class="icon-btn" type="button" data-icon="save" title="Save workspace (Ctrl+S)" aria-label="Save workspace"></button>
         <button id="btn-download" class="icon-btn" type="button" data-icon="download" title="Download the open file" aria-label="Download the open file"></button>
         <button id="btn-theme" class="icon-btn" type="button" data-icon="moon" title="Switch light / dark theme" aria-label="Switch light or dark theme"></button>
+        <div class="more-wrap">
+          <button id="btn-more" class="icon-btn" type="button" data-icon="more" title="More tools" aria-label="More tools" aria-haspopup="true" aria-expanded="false"></button>
+          <div id="more-menu" class="menu-dropdown hidden" role="menu" aria-label="More tools">
+            <button type="button" role="menuitem" class="menu-item" data-more-action="open-folder"><span class="menu-icon" data-icon="folderOpen"></span><span>Open folder…</span></button>
+            <button type="button" role="menuitem" class="menu-item" data-more-action="search"><span class="menu-icon" data-icon="search"></span><span>Search workspace</span><kbd>Ctrl+Shift+F</kbd></button>
+            <button type="button" role="menuitem" class="menu-item" data-more-action="snippets"><span class="menu-icon" data-icon="snippet"></span><span>Snippets</span></button>
+            <button type="button" role="menuitem" class="menu-item" data-more-action="inspector"><span class="menu-icon" data-icon="variable"></span><span>Variable inspector</span><kbd>Ctrl+Shift+E</kbd></button>
+            <button type="button" role="menuitem" class="menu-item" data-more-action="repl"><span class="menu-icon" data-icon="terminal"></span><span>Python REPL</span></button>
+            <div class="menu-sep" role="separator"></div>
+            <button type="button" role="menuitem" class="menu-item" data-more-action="backup"><span class="menu-icon" data-icon="archive"></span><span>Backup workspace (.zip)</span></button>
+            <button type="button" role="menuitem" class="menu-item" data-more-action="restore"><span class="menu-icon" data-icon="upload"></span><span>Restore from backup…</span></button>
+            <button type="button" role="menuitem" class="menu-item" data-more-action="export-html"><span class="menu-icon" data-icon="html"></span><span>Export notebook as HTML</span></button>
+            <button type="button" role="menuitem" class="menu-item" data-more-action="share"><span class="menu-icon" data-icon="share"></span><span>Share link</span></button>
+            <div class="menu-sep" role="separator"></div>
+            <button type="button" role="menuitem" class="menu-item" data-more-action="shortcuts"><span class="menu-icon" data-icon="keyboard"></span><span>Keyboard shortcuts</span><kbd>Ctrl+Shift+H</kbd></button>
+            <button type="button" role="menuitem" class="menu-item" data-more-action="install"><span class="menu-icon" data-icon="install"></span><span>Install PyForge app</span></button>
+          </div>
+        </div>
       </div>
     </header>
 
@@ -49,8 +73,11 @@
             <button id="btn-new-notebook" class="icon-btn sm" type="button" data-icon="notebookPlus" title="New notebook" aria-label="New notebook"></button>
             <button id="btn-new-file" class="icon-btn sm" type="button" data-icon="filePlus" title="New text file" aria-label="New text file"></button>
             <button id="btn-new-folder" class="icon-btn sm" type="button" data-icon="folderPlus" title="New folder" aria-label="New folder"></button>
+            <button id="btn-open-folder" class="icon-btn sm" type="button" data-icon="folderOpen" title="Open a local folder" aria-label="Open local folder"></button>
             <button id="btn-upload" class="icon-btn sm" type="button" data-icon="upload" title="Upload files (.ipynb, .py, .csv, .json, .txt)" aria-label="Upload files"></button>
-            <input id="file-upload" type="file" multiple hidden accept=".ipynb,.py,.csv,.tsv,.json,.txt,.md,.markdown,.html,.htm,.css,.js,.mjs,.ts,.xml,.yaml,.yml,.toml,.ini,.sh,.sql,.log,.ipynb">
+            <input id="file-upload" type="file" multiple hidden accept=".ipynb,.py,.csv,.tsv,.json,.txt,.md,.markdown,.html,.htm,.css,.js,.mjs,.ts,.xml,.yaml,.yml,.toml,.ini,.sh,.sql,.log">
+            <input id="folder-upload" type="file" webkitdirectory multiple hidden>
+            <input id="restore-upload" type="file" accept=".zip,application/zip" hidden>
           </div>
         </div>
         <div id="file-tree" class="file-tree" role="tree" aria-label="Workspace files"></div>
@@ -73,9 +100,24 @@
               </button>
             </div>
             <div class="nt-group">
-              <span id="nb-meta" class="nb-meta"></span>
+              <button id="btn-run-notebook" class="btn btn-primary" type="button" title="Run every code cell in this notebook from the top">
+                <span class="btn-icon" data-icon="play"></span><span class="btn-label">Run notebook</span>
+              </button>
+              <button id="btn-restart-run" class="btn" type="button" title="Restart the Python runtime and run the notebook from scratch">
+                <span class="btn-icon" data-icon="restart"></span><span class="btn-label">Restart &amp; run</span>
+              </button>
               <button id="btn-clear-outputs" class="btn btn-ghost" type="button" title="Clear outputs of every cell">Clear outputs</button>
+              <button id="btn-snippets" class="btn btn-ghost" type="button" title="Insert a code snippet">
+                <span class="btn-icon" data-icon="snippet"></span><span>Snippets</span>
+              </button>
+              <button id="btn-export-html" class="btn btn-ghost" type="button" title="Export this notebook as a standalone HTML page">Export HTML</button>
+              <button id="btn-share" class="btn btn-ghost" type="button" title="Copy a share link for this notebook">
+                <span class="btn-icon" data-icon="share"></span><span>Share</span>
+              </button>
               <button id="btn-export-py" class="btn btn-ghost" type="button" title="Export the code cells as a .py script">Export .py</button>
+            </div>
+            <div class="nt-group">
+              <span id="nb-meta" class="nb-meta"></span>
             </div>
           </div>
           <div id="cells" class="cells" aria-label="Notebook cells"></div>
@@ -86,11 +128,13 @@
             <span id="file-view-name" class="file-view-name"></span>
             <span id="file-view-meta" class="file-view-meta"></span>
             <span class="spacer"></span>
+            <button id="btn-csv-toggle" class="btn btn-ghost hidden" type="button" title="Switch between the raw text editor and a sortable table">Table view</button>
             <button id="btn-run-script" class="btn btn-primary hidden" type="button" title="Run this Python script (Ctrl+Enter)">
               <span class="btn-icon" data-icon="play"></span><span class="btn-label">Run script</span>
             </button>
           </div>
           <div id="file-editor" class="file-editor"></div>
+          <div id="csv-view" class="csv-view hidden" aria-label="CSV table view"></div>
           <div id="script-output" class="script-output hidden">
             <div class="script-output-head">
               <span class="script-output-title"><span class="btn-icon" data-icon="terminal"></span> Script output</span>
@@ -110,6 +154,23 @@
             </button>
           </div>
         </section>
+
+        <section id="repl-dock" class="repl-dock hidden" aria-label="Python REPL">
+          <div class="repl-head">
+            <span class="repl-title"><span class="repl-ico" data-icon="terminal"></span> Python REPL</span>
+            <div class="repl-head-actions">
+              <button id="btn-repl-clear" class="btn btn-ghost btn-sm" type="button">Clear</button>
+              <button id="btn-repl-close" class="icon-btn sm" type="button" data-icon="x" title="Close REPL" aria-label="Close REPL"></button>
+            </div>
+          </div>
+          <div id="repl-output" class="repl-output" aria-live="polite"></div>
+          <div id="repl-stdin-host" class="repl-stdin-host hidden"></div>
+          <div class="repl-input-row">
+            <span class="repl-prompt" aria-hidden="true">›››</span>
+            <textarea id="repl-input" class="repl-input" rows="1" spellcheck="false" autocomplete="off" placeholder="Type Python and press Enter (Shift+Enter for a new line)" aria-label="REPL input"></textarea>
+            <button id="btn-repl-run" class="btn btn-primary btn-sm" type="button">Run</button>
+          </div>
+        </section>
       </main>
     </div>
 
@@ -117,6 +178,7 @@
       <div class="status-left">
         <span id="status-dot" class="status-dot dot-booting" aria-hidden="true"></span>
         <span id="status-text" class="status-text">Starting PyForge…</span>
+        <span id="boot-progress" class="boot-progress hidden" aria-hidden="true"><span id="boot-progress-fill" class="boot-progress-fill"></span></span>
       </div>
       <div class="status-right">
         <span id="save-status" class="save-status"></span>
@@ -124,6 +186,14 @@
         <span id="runtime-info" class="runtime-info">Python runtime loading</span>
       </div>
     </footer>
+  </div>
+
+  <div id="drop-overlay" class="drop-overlay hidden" aria-hidden="true">
+    <div class="drop-card">
+      <span class="drop-icon" data-icon="upload" data-icon-size="34"></span>
+      <div class="drop-title">Drop files or folders to add them</div>
+      <div class="drop-sub">Notebooks, scripts, data and site files go straight into the workspace</div>
+    </div>
   </div>
 
   <!-- Packages modal -->
@@ -161,6 +231,227 @@
     </div>
   </div>
 
+  <!-- Live preview modal -->
+  <div id="modal-live" class="modal-backdrop hidden" role="presentation">
+    <div class="modal modal-lg" role="dialog" aria-modal="true" aria-labelledby="live-title">
+      <div class="modal-head">
+        <div>
+          <h2 id="live-title">Live preview server</h2>
+          <p class="modal-sub">Serves the workspace over a local preview URL. Save a file and the preview refreshes itself.</p>
+        </div>
+        <button class="icon-btn" type="button" data-close-modal="modal-live" data-icon="x" title="Close" aria-label="Close live preview"></button>
+      </div>
+      <div class="modal-body">
+        <div class="live-controls">
+          <label class="field live-entry-field">
+            <span>Entry HTML file</span>
+            <select id="live-entry" class="text-input"></select>
+          </label>
+          <button id="btn-live-start" class="btn btn-primary" type="button"><span class="btn-icon" data-icon="live"></span><span>Start server</span></button>
+          <button id="btn-live-open" class="btn" type="button" disabled title="Open the preview in a new browser tab">Open in new tab</button>
+          <button id="btn-live-stop" class="btn" type="button" disabled>Stop</button>
+        </div>
+        <label class="check-row"><input id="live-autoreload" type="checkbox" checked><span>Auto-reload preview when a file is saved</span></label>
+        <div id="live-status" class="modal-status">Choose an HTML file and press Start server.</div>
+        <iframe id="live-preview" class="live-preview" title="Live preview" sandbox="allow-scripts allow-same-origin allow-forms allow-modals allow-popups"></iframe>
+      </div>
+    </div>
+  </div>
+
+  <!-- GitHub modal -->
+  <div id="modal-github" class="modal-backdrop hidden" role="presentation">
+    <div class="modal modal-lg gh-modal" role="dialog" aria-modal="true" aria-labelledby="gh-title">
+      <div class="modal-head">
+        <div>
+          <h2 id="gh-title">Push to GitHub</h2>
+          <p class="modal-sub">Connect with a personal access token, pick what to push, and confirm every commit. Nothing is pushed automatically.</p>
+        </div>
+        <button class="icon-btn" type="button" data-close-modal="modal-github" data-icon="x" title="Close" aria-label="Close GitHub push"></button>
+      </div>
+      <div class="modal-body">
+        <div id="gh-connect-panel">
+          <div class="form-grid">
+            <label class="field field-wide">
+              <span>Personal access token <span class="field-hint">(fine-grained or classic, Contents: read &amp; write)</span></span>
+              <input id="gh-token" type="password" class="text-input" placeholder="ghp_… or github_pat_…" autocomplete="off" spellcheck="false">
+            </label>
+            <label class="field">
+              <span>Repository</span>
+              <input id="gh-repo" class="text-input" placeholder="owner/repo or GitHub URL" autocomplete="off" spellcheck="false">
+            </label>
+            <label class="field">
+              <span>Default branch</span>
+              <input id="gh-branch" class="text-input" value="main" autocomplete="off" spellcheck="false">
+            </label>
+            <label class="field field-wide">
+              <span>Repository folder <span class="field-hint">(optional — push into a subfolder of the repo)</span></span>
+              <input id="gh-prefix" class="text-input" placeholder="e.g. notebooks or site/demo" autocomplete="off" spellcheck="false">
+            </label>
+          </div>
+          <label class="check-row"><input id="gh-remember" type="checkbox"><span>Remember the token in this browser (stored in localStorage; otherwise kept only for this tab)</span></label>
+          <div class="form-actions">
+            <button id="btn-gh-connect" class="btn btn-primary" type="button"><span class="btn-icon" data-icon="github"></span><span>Connect</span></button>
+            <a class="link-muted" href="https://github.com/settings/tokens/new?scopes=repo&description=PyForge" target="_blank" rel="noopener noreferrer">Create a token ↗</a>
+          </div>
+          <div id="gh-connect-status" class="modal-status" role="status"></div>
+        </div>
+
+        <div id="gh-push-panel" class="hidden">
+          <div class="gh-connected-bar">
+            <span id="gh-connected-info" class="gh-connected-info"></span>
+            <button id="btn-gh-disconnect" class="btn btn-ghost btn-sm" type="button">Disconnect</button>
+          </div>
+          <div class="gh-scope-block">
+            <div class="gh-scope-row" role="radiogroup" aria-label="What to push">
+              <label class="radio-row"><input type="radio" name="gh-scope" value="workspace" checked><span>Whole workspace</span></label>
+              <label class="radio-row"><input type="radio" name="gh-scope" value="file"><span>One file</span></label>
+              <label class="radio-row"><input type="radio" name="gh-scope" value="folder"><span>One folder</span></label>
+            </div>
+            <select id="gh-file-select" class="text-input hidden" aria-label="File to push"></select>
+            <select id="gh-folder-select" class="text-input hidden" aria-label="Folder to push"></select>
+          </div>
+          <div class="form-grid">
+            <label class="field">
+              <span>Branch</span>
+              <input id="gh-push-branch" class="text-input" value="main" autocomplete="off" spellcheck="false">
+            </label>
+            <label class="field">
+              <span>Repository folder <span class="field-hint">(optional)</span></span>
+              <input id="gh-push-prefix" class="text-input" placeholder="leave empty for repo root" autocomplete="off" spellcheck="false">
+            </label>
+            <label class="field field-wide">
+              <span>Commit message</span>
+              <input id="gh-message" class="text-input" value="Update from PyForge" autocomplete="off">
+            </label>
+          </div>
+          <div id="gh-plan" class="gh-plan">Choose what to push to see the file list.</div>
+          <div class="form-actions">
+            <button id="btn-gh-push" class="btn btn-primary" type="button"><span class="btn-icon" data-icon="saveCloud"></span><span>Push…</span></button>
+          </div>
+          <div id="gh-push-status" class="modal-status" role="status"></div>
+        </div>
+      </div>
+
+      <div id="gh-permission-panel" class="gh-permission hidden" role="alertdialog" aria-modal="true" aria-labelledby="gh-perm-title">
+        <h3 id="gh-perm-title" class="gh-perm-title">Confirm push to GitHub</h3>
+        <div id="gh-permission-summary" class="gh-permission-summary"></div>
+        <label class="check-row gh-perm-check"><input id="gh-permission-check" type="checkbox"><span>I have permission to write this content to this repository and branch.</span></label>
+        <div class="form-actions">
+          <button id="btn-gh-permission-cancel" class="btn" type="button">Cancel</button>
+          <button id="btn-gh-permission-confirm" class="btn btn-primary" type="button" disabled>Push now</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Command palette -->
+  <div id="modal-palette" class="modal-backdrop hidden" role="presentation">
+    <div class="modal modal-palette" role="dialog" aria-modal="true" aria-label="Command palette">
+      <input id="palette-input" class="palette-input" type="text" placeholder="Type a command or file name…" autocomplete="off" spellcheck="false" aria-label="Command palette search">
+      <div id="palette-list" class="palette-list" role="listbox" aria-label="Commands"></div>
+    </div>
+  </div>
+
+  <!-- Workspace search -->
+  <div id="modal-search" class="modal-backdrop hidden" role="presentation">
+    <div class="modal modal-lg" role="dialog" aria-modal="true" aria-labelledby="search-title">
+      <div class="modal-head">
+        <div>
+          <h2 id="search-title">Search workspace</h2>
+          <p class="modal-sub">Find text across every notebook, script and file.</p>
+        </div>
+        <button class="icon-btn" type="button" data-close-modal="modal-search" data-icon="x" title="Close" aria-label="Close search"></button>
+      </div>
+      <div class="modal-body">
+        <input id="search-input" class="text-input search-input" type="search" placeholder="Search for text…" autocomplete="off" spellcheck="false" aria-label="Search text">
+        <div id="search-results" class="search-results"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Snippets -->
+  <div id="modal-snippets" class="modal-backdrop hidden" role="presentation">
+    <div class="modal modal-lg" role="dialog" aria-modal="true" aria-labelledby="snippets-title">
+      <div class="modal-head">
+        <div>
+          <h2 id="snippets-title">Code snippets</h2>
+          <p class="modal-sub">Insert a snippet as a new code cell (at the end of the notebook, or after the active cell) or copy it. Tip: type <code>!</code> (or <code>!css</code>, <code>!js</code>, <code>!py</code>…) on its own line in an editor and press Enter to expand a template.</p>
+        </div>
+        <button class="icon-btn" type="button" data-close-modal="modal-snippets" data-icon="x" title="Close" aria-label="Close snippets"></button>
+      </div>
+      <div class="modal-body">
+        <input id="snippet-search" class="text-input search-input" type="search" placeholder="Filter snippets…" autocomplete="off" spellcheck="false" aria-label="Filter snippets">
+        <div id="snippet-list" class="snippet-list"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Variable inspector -->
+  <div id="modal-inspector" class="modal-backdrop hidden" role="presentation">
+    <div class="modal modal-lg" role="dialog" aria-modal="true" aria-labelledby="inspector-title">
+      <div class="modal-head">
+        <div>
+          <h2 id="inspector-title">Variable inspector</h2>
+          <p class="modal-sub">Public names currently defined in the Python runtime.</p>
+        </div>
+        <div class="modal-head-actions">
+          <button id="btn-inspector-refresh" class="btn btn-ghost btn-sm" type="button"><span class="btn-icon" data-icon="refresh"></span><span>Refresh</span></button>
+          <button class="icon-btn" type="button" data-close-modal="modal-inspector" data-icon="x" title="Close" aria-label="Close inspector"></button>
+        </div>
+      </div>
+      <div class="modal-body">
+        <div id="inspector-status" class="modal-status"></div>
+        <div id="inspector-body" class="inspector-body"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Keyboard shortcuts -->
+  <div id="modal-shortcuts" class="modal-backdrop hidden" role="presentation">
+    <div class="modal modal-lg" role="dialog" aria-modal="true" aria-labelledby="shortcuts-title">
+      <div class="modal-head">
+        <div>
+          <h2 id="shortcuts-title">Keyboard shortcuts</h2>
+          <p class="modal-sub">Ctrl works as Cmd on macOS.</p>
+        </div>
+        <button class="icon-btn" type="button" data-close-modal="modal-shortcuts" data-icon="x" title="Close" aria-label="Close shortcuts"></button>
+      </div>
+      <div class="modal-body">
+        <div class="shortcut-grid">
+          <div class="shortcut-row"><span>Run cell and move to the next</span><kbd>Shift+Enter</kbd></div>
+          <div class="shortcut-row"><span>Run cell and stay</span><kbd>Ctrl+Enter</kbd></div>
+          <div class="shortcut-row"><span>Run cell and insert below</span><kbd>Alt+Enter</kbd></div>
+          <div class="shortcut-row"><span>Run notebook</span><kbd>Ctrl+Shift+Enter</kbd></div>
+          <div class="shortcut-row"><span>Save workspace</span><kbd>Ctrl+S</kbd></div>
+          <div class="shortcut-row"><span>Toggle sidebar</span><kbd>Ctrl+B</kbd></div>
+          <div class="shortcut-row"><span>Command palette</span><kbd>Ctrl+K</kbd></div>
+          <div class="shortcut-row"><span>Search workspace</span><kbd>Ctrl+Shift+F</kbd></div>
+          <div class="shortcut-row"><span>Variable inspector</span><kbd>Ctrl+Shift+E</kbd></div>
+          <div class="shortcut-row"><span>Live preview</span><kbd>Ctrl+Shift+L</kbd></div>
+          <div class="shortcut-row"><span>Push to GitHub</span><kbd>Ctrl+Shift+G</kbd></div>
+          <div class="shortcut-row"><span>Keyboard shortcuts</span><kbd>Ctrl+Shift+H</kbd></div>
+          <div class="shortcut-row"><span>Close dialog / palette</span><kbd>Esc</kbd></div>
+        </div>
+        <h3 class="shortcut-section-title">Code templates — type on its own line, then press <kbd>Enter</kbd></h3>
+        <p class="shortcut-hint">Works in notebook code cells and file editors. Inside a notebook cell, <kbd>Shift+Enter</kbd>, <kbd>Ctrl+Enter</kbd> and <kbd>Alt+Enter</kbd> expand it too. Typing <code>!</code> also lists templates in the autocomplete menu.</p>
+        <div class="shortcut-grid">
+          <div class="shortcut-row"><span>HTML5 boilerplate</span><kbd>!</kbd></div>
+          <div class="shortcut-row"><span>HTML page linked to style.css + script.js</span><kbd>!page</kbd></div>
+          <div class="shortcut-row"><span>CSS starter stylesheet</span><kbd>!css</kbd></div>
+          <div class="shortcut-row"><span>JavaScript starter</span><kbd>!js</kbd></div>
+          <div class="shortcut-row"><span>Python script entry point</span><kbd>!py</kbd></div>
+          <div class="shortcut-row"><span>Markdown notes skeleton</span><kbd>!md</kbd></div>
+          <div class="shortcut-row"><span>README skeleton</span><kbd>!readme</kbd></div>
+          <div class="shortcut-row"><span>Matplotlib line chart</span><kbd>!plot</kbd></div>
+          <div class="shortcut-row"><span>pandas DataFrame starter</span><kbd>!df</kbd></div>
+          <div class="shortcut-row"><span>HTML table</span><kbd>!table</kbd></div>
+          <div class="shortcut-row"><span>HTML form</span><kbd>!form</kbd></div>
+          <div class="shortcut-row"><span>JavaScript fetch example</span><kbd>!fetch</kbd></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- Prompt / confirm dialog -->
   <div id="modal-dialog" class="modal-backdrop hidden" role="presentation">
     <div class="modal modal-sm" role="dialog" aria-modal="true" aria-labelledby="dialog-title">
@@ -180,18 +471,20 @@
 
   <div id="toasts" class="toasts" aria-live="polite" aria-atomic="false"></div>
 
-  <!-- Cross-origin isolation on static hosts (GitHub Pages): enables SharedArrayBuffer so input() works. Skipped when the server already sends COOP/COEP. -->
+  <!-- Service worker registration: offline shell + cross-origin isolation (COOP/COEP) on static hosts. -->
   <script>
     (function () {
-      if (window.crossOriginIsolated !== false || !window.isSecureContext) return;
-      if (!('serviceWorker' in navigator)) return;
+      if (!('serviceWorker' in navigator) || !window.isSecureContext) return;
+      var wasIsolated = window.crossOriginIsolated === true;
       var reloaded = false;
       navigator.serviceWorker.addEventListener('controllerchange', function () {
-        if (reloaded) return;
+        if (reloaded || wasIsolated) return;
         reloaded = true;
         window.location.reload();
       });
-      navigator.serviceWorker.register('coi-serviceworker.js').catch(function () {});
+      navigator.serviceWorker.register('sw.js').catch(function () {
+        if (!wasIsolated) navigator.serviceWorker.register('coi-serviceworker.js').catch(function () {});
+      });
     })();
   </script>
   <script src="runtime-config.js" onerror="void 0"></script>
