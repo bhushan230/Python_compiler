@@ -27,6 +27,7 @@ import {
   loadWorkspace,
   saveWorkspace,
   seedWorkspace,
+  normalizeLanguage,
 } from './storage.js';
 import { parseIpynb, notebookToJson, notebookToPython } from './ipynb.js';
 import {
@@ -36,14 +37,66 @@ import {
   setMonacoTheme,
   autoSizeCellEditor,
   tryExpandTemplate,
+  setEditorLanguage,
+  getEditorBreakpoints,
 } from './monaco.js';
 import {
   renderMarkdown,
   renderOutputs,
   stripAnsi,
   outputIsError,
+  refreshPlotlyTheme,
+  setWidgetDispatcher,
 } from './render.js';
-import { RuntimeClient } from './runtime.js';
+import {
+  RuntimeClient,
+  DEBUG_CMD_STEP,
+  DEBUG_CMD_CONTINUE,
+  DEBUG_CMD_STOP,
+} from './runtime.js';
+import { renderEditableGrid } from './grid.js';
+import { extractOutline } from './outline.js';
+import {
+  validateQuery,
+  findInCells,
+  replaceAllInCells,
+  replaceMatchInSource,
+  computeReplacement,
+} from './findreplace.js';
+import { diffWorkspaceWithRemote, compactDiff } from './diff.js';
+import { mergeFolderSync, snapshotFromFiles, formatSyncSummary } from './localfolder.js';
+import { runJavaScriptCell, normalizeCellLanguage, monacoLanguageFor } from './jscell.js';
+import {
+  PKG_CACHE_NAME,
+  loadPkgHistory,
+  recordPkgInstall,
+  savePkgHistory,
+  readWheelCacheStats,
+  formatCacheBytes,
+} from './pkgcache.js';
+import {
+  ASSISTANT_KEY,
+  ASSISTANT_SESSION_KEY,
+  ASSISTANT_DEFAULT_BASE,
+  ASSISTANT_DEFAULT_MODEL,
+  loadAssistantConfig,
+  saveAssistantConfig,
+  buildAssistantMessages,
+  extractCodeBlocks,
+  askAssistant,
+} from './assistant.js';
+import {
+  createCollabClient,
+  makeSessionId,
+  loadDisplayName,
+  saveDisplayName,
+} from './collab.js';
+import {
+  CHANGELOG,
+  shouldShowWhatsNew,
+  loadSeenVersion,
+  markVersionSeen,
+} from './changelog.js';
 import { createZip, readZip } from './zip.js';
 import { parseDelimited } from './csv.js';
 import {
@@ -70,7 +123,7 @@ import {
   findDefaultEntry,
 } from './live-server.js';
 import { SNIPPETS } from './snippets.js';
-import { enhanceTables, buildDataTable } from './table.js';
+import { enhanceTables } from './table.js';
 import { notebookToHtml } from './export-html.js';
 
 const $ = (id) => document.getElementById(id);
@@ -107,10 +160,23 @@ const state = {
   repl: { open: false, busy: false, history: [], histIndex: -1, draft: '', seq: 0, liveEl: null },
   live: { running: false, mode: null, scope: null, entry: null, inlineHtml: '', blobUrl: null, syncSeq: 0 },
   gh: { client: null, info: null, config: null, plan: null, pending: null },
+  ghPull: { result: null, items: [], selected: new Set(), activePath: null, loading: false },
   palette: { open: false, items: [], index: 0 },
   search: { items: [], timer: null },
   installPrompt: null,
   bootProgressTimer: null,
+  selection: new Set(),
+  drag: { cellId: null, overId: null },
+  debug: { active: false, paused: false, cellId: null, lineno: 0, filename: '', line: '', locals: {}, step: false },
+  find: { open: false, matches: [], index: -1, query: '', opts: { caseSensitive: false, regex: false }, truncated: false, error: '' },
+  outlineOpen: false,
+  folder: { handle: null, snapshot: {}, name: '' },
+  assistant: { history: [], busy: false, blocks: [] },
+  tests: { running: false, last: null },
+  collab: null,
+  presence: [],
+  updateToastShown: false,
+  swRegistration: null,
 };
 
 let dialogResolve = null;
@@ -160,6 +226,64 @@ function activeNode() {
 function activeNotebook() {
   const node = activeNode();
   return node && node.type === 'notebook' ? node : null;
+}
+
+// ---- notebook kernels ------------------------------------------------------
+
+function notebookKernelId(node) {
+  if (!node) return 'default';
+  if (!node.kernelId) {
+    node.kernelId = `kernel_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+  }
+  return String(node.kernelId);
+}
+
+function kernelLabel(kernelId) {
+  const id = String(kernelId || 'default');
+  return `kernel-${id.slice(-4)}`;
+}
+
+function updateKernelChip() {
+  const chip = $('kernel-chip');
+  const btn = $('btn-kernel-restart');
+  if (!chip) return;
+  const node = activeNode();
+  if (node && node.type === 'notebook') {
+    const id = notebookKernelId(node);
+    chip.textContent = kernelLabel(id);
+    chip.title = `Active notebook kernel: ${id}`;
+    chip.classList.remove('hidden');
+    if (btn) btn.classList.remove('hidden');
+  } else {
+    chip.textContent = 'kernel';
+    chip.title = 'Notebook kernels are per notebook';
+    chip.classList.add('hidden');
+    if (btn) btn.classList.add('hidden');
+  }
+}
+
+async function restartNotebookKernel() {
+  const node = activeNotebook();
+  if (!node) return;
+  const kernelId = notebookKernelId(node);
+  if (!state.runtime) return;
+  const btn = $('btn-kernel-restart');
+  if (btn) btn.disabled = true;
+  try {
+    const res = await state.runtime.resetKernel(kernelId);
+    if (res && res.ok) {
+      for (const cell of node.cells || []) {
+        if (cell.cell_type === 'code') cell.execution_count = null;
+      }
+      for (const view of state.cellViews.values()) setExecLabel(view);
+      markDirty();
+      toast(`${kernelLabel(kernelId)} restarted — notebook variables cleared.`, 'info', 2600);
+    } else {
+      toast('Could not restart the kernel.', 'error', 3000);
+    }
+  } finally {
+    if (btn) btn.disabled = false;
+  }
 }
 
 function sortChildren(children) {
@@ -763,6 +887,134 @@ function applyFsFiles(fsFiles) {
   }
 }
 
+function ensureFolderPath(parts) {
+  let cur = state.workspace.root;
+  for (const raw of parts) {
+    const seg = sanitizeName(raw, 'Folder');
+    let next = cur.children.find((c) => c.type === 'folder' && c.name === seg);
+    if (!next) {
+      next = createFolderNode(seg);
+      cur.children.push(next);
+    }
+    cur = next;
+  }
+  return cur;
+}
+
+// Create or update a workspace path from external content (GitHub pull, folder
+// sync). Returns { node, changed, created }. Notebook .ipynb files parse back
+// into notebook nodes in place so open notebooks keep their identity.
+function upsertWorkspaceFile(rawPath, content, { asNotebook = true } = {}) {
+  const parts = String(rawPath || '').split('/').filter(Boolean);
+  if (!parts.length || parts.some((p) => p === '.' || p === '..')) return { node: null, changed: false, created: false };
+  if (!state.workspace) return { node: null, changed: false, created: false };
+  const text = String(content == null ? '' : content);
+  const path = parts.join('/');
+  const fileName = parts[parts.length - 1];
+  const isIpynb = /\.ipynb$/i.test(fileName);
+  const existing = findNodeByPath(state.workspace.root, path);
+  if (existing) {
+    if (existing.type === 'notebook') {
+      const parsed = parseIpynb(text, existing.name);
+      if (!parsed.ok) return { node: existing, changed: false, created: false };
+      const before = notebookToJson(existing, { pythonVersion: pythonVersionForExport() });
+      const after = notebookToJson(parsed.notebook, { pythonVersion: pythonVersionForExport() });
+      if (before === after) return { node: existing, changed: false, created: false };
+      existing.cells = parsed.notebook.cells;
+      existing.metadata = parsed.notebook.metadata;
+      return { node: existing, changed: true, created: false };
+    }
+    if (existing.type === 'file') {
+      if (isIpynb && asNotebook) {
+        const parsed = parseIpynb(text, existing.name);
+        if (parsed.ok) {
+          const loc = findNode(state.workspace.root, existing.id);
+          if (loc && loc.parent) {
+            parsed.notebook.id = existing.id;
+            parsed.notebook.name = existing.name;
+            loc.parent.children[loc.index] = parsed.notebook;
+            return { node: parsed.notebook, changed: true, created: false };
+          }
+        }
+      }
+      if (existing.content === text) return { node: existing, changed: false, created: false };
+      existing.content = text;
+      return { node: existing, changed: true, created: false };
+    }
+    return { node: existing, changed: false, created: false };
+  }
+  const parent = ensureFolderPath(parts.slice(0, -1));
+  const baseName = sanitizeName(fileName, 'file.txt');
+  const name = uniqueChildName(parent, baseName);
+  let node = null;
+  if (isIpynb && asNotebook) {
+    const parsed = parseIpynb(text, name);
+    if (parsed.ok) {
+      parsed.notebook.name = name;
+      node = parsed.notebook;
+    }
+  }
+  if (!node) node = createFileNode(name, text);
+  parent.children.push(node);
+  return { node, changed: true, created: true };
+}
+
+function removeWorkspaceFile(rawPath) {
+  const path = String(rawPath || '').split('/').filter(Boolean).join('/');
+  if (!path || !state.workspace) return null;
+  const existing = findNodeByPath(state.workspace.root, path);
+  if (!existing || existing.type === 'folder') return null;
+  const loc = findNode(state.workspace.root, existing.id);
+  if (!loc || !loc.parent) return null;
+  loc.parent.children.splice(loc.index, 1);
+  return existing;
+}
+
+// Reload whatever view is showing after bulk workspace edits from sync/pull.
+function refreshWorkspaceViews() {
+  if (!state.workspace) return;
+  renderTree();
+  const activeId = state.workspace.activeFileId;
+  const found = activeId ? findNode(state.workspace.root, activeId) : null;
+  if (found && found.node.type !== 'folder') {
+    showNode(found.node);
+  } else {
+    const first = firstOpenableNode();
+    if (first) {
+      state.workspace.activeFileId = first.id;
+      showNode(first);
+    } else {
+      showEmpty();
+    }
+  }
+  markDirty();
+}
+
+// Collect text files AND notebooks serialised as .ipynb for two-way folder sync.
+function collectSyncFiles() {
+  const map = {};
+  if (!state.workspace) return map;
+  const pythonVersion = pythonVersionForExport();
+  const walk = (node, trail) => {
+    if (!node) return;
+    if (node.type === 'folder') {
+      const nextTrail = node.name ? [...trail, node.name] : trail;
+      for (const child of node.children || []) walk(child, nextTrail);
+      return;
+    }
+    if (node.type === 'notebook') {
+      const fileName = /\.ipynb$/i.test(node.name) ? node.name : `${node.name}.ipynb`;
+      map[[...trail, fileName].join('/')] = notebookToJson(node, { pythonVersion });
+      return;
+    }
+    if (node.type === 'file') {
+      map[[...trail, node.name].join('/')] = String(node.content == null ? '' : node.content);
+    }
+  };
+  walk(state.workspace.root, []);
+  return map;
+}
+
 // ---- notebook rendering -----------------------------------------------------
 
 function refreshNotebookMeta() {
@@ -789,7 +1041,10 @@ function disposeCellViews() {
   state.cellViews.clear();
   state.mdEditing.clear();
   state.activeCellId = null;
+  state.selection.clear();
   $('cells').innerHTML = '';
+  const bar = $('multi-actions');
+  if (bar) bar.classList.add('hidden');
 }
 
 function setActiveCell(cellId) {
@@ -804,6 +1059,7 @@ function renderCellOutputs(view) {
   const outputs = Array.isArray(view.cell.outputs) ? view.cell.outputs : [];
   view.outputsEl.innerHTML = '';
   view.liveEl = null;
+  view.liveErrEl = null;
   if (!outputs.length) {
     view.outputsEl.classList.add('hidden');
     view.el.classList.remove('has-error');
@@ -834,10 +1090,20 @@ function startCellRunUi(view) {
   const wrap = document.createElement('div');
   wrap.className = 'outputs-live';
   const pre = document.createElement('pre');
-  pre.className = 'live-stream';
-  wrap.appendChild(pre);
+  pre.className = 'live-stream live-stdout';
+  const preErr = document.createElement('pre');
+  preErr.className = 'live-stream live-stderr';
+  wrap.append(pre, preErr);
   view.outputsEl.appendChild(wrap);
   view.liveEl = pre;
+  view.liveErrEl = preErr;
+}
+
+function cellLangOptionLabel(language) {
+  const lang = normalizeCellLanguage(language);
+  if (lang === 'javascript') return 'JavaScript';
+  if (lang === 'sql') return 'SQL';
+  return 'Python';
 }
 
 function buildCellView(node, cell, afterEl = null) {
@@ -846,12 +1112,22 @@ function buildCellView(node, cell, afterEl = null) {
   el.className = `cell ${isCode ? 'cell-code' : 'cell-markdown'}`;
   el.dataset.cellId = cell.id;
   el.dataset.cellType = cell.cell_type;
+  if (isCode) el.dataset.language = normalizeCellLanguage(cell.language);
 
   if (isCode) {
     el.innerHTML = `
       <div class="cell-gutter">
+        <div class="cell-gutter-top">
+          <input class="cell-select" type="checkbox" title="Select cell (Ctrl+click)" aria-label="Select cell">
+          <span class="cell-drag" draggable="true" title="Drag to reorder" aria-hidden="true">⋮⋮</span>
+        </div>
         <button class="run-btn" type="button" title="Run cell (Shift+Enter)" aria-label="Run cell"></button>
         <span class="exec-count"></span>
+        <select class="cell-lang" title="Cell language" aria-label="Cell language">
+          <option value="python">Python</option>
+          <option value="javascript">JS</option>
+          <option value="sql">SQL</option>
+        </select>
       </div>
       <div class="cell-main">
         <div class="cell-editor"></div>
@@ -872,6 +1148,10 @@ function buildCellView(node, cell, afterEl = null) {
   } else {
     el.innerHTML = `
       <div class="cell-gutter">
+        <div class="cell-gutter-top">
+          <input class="cell-select" type="checkbox" title="Select cell (Ctrl+click)" aria-label="Select cell">
+          <span class="cell-drag" draggable="true" title="Drag to reorder" aria-hidden="true">⋮⋮</span>
+        </div>
         <span class="md-badge">MD</span>
       </div>
       <div class="cell-main">
@@ -903,12 +1183,34 @@ function buildCellView(node, cell, afterEl = null) {
     outputsEl: el.querySelector('.cell-outputs'),
     runBtn: el.querySelector('.run-btn'),
     execEl: el.querySelector('.exec-count'),
+    langEl: el.querySelector('.cell-lang'),
+    selectEl: el.querySelector('.cell-select'),
+    dragEl: el.querySelector('.cell-drag'),
     editor: null,
     mdEditor: null,
     liveEl: null,
+    liveErrEl: null,
   };
 
   state.cellViews.set(cell.id, view);
+
+  if (view.selectEl) {
+    view.selectEl.addEventListener('click', (event) => event.stopPropagation());
+    view.selectEl.addEventListener('change', (event) => {
+      event.stopPropagation();
+      setCellSelected(cell.id, view.selectEl.checked);
+    });
+  }
+  if (view.langEl) {
+    view.langEl.value = normalizeCellLanguage(cell.language);
+    view.langEl.addEventListener('click', (event) => event.stopPropagation());
+    view.langEl.addEventListener('mousedown', (event) => event.stopPropagation());
+    view.langEl.addEventListener('change', (event) => {
+      event.stopPropagation();
+      setCellLanguage(view, view.langEl.value);
+    });
+  }
+  setupCellDrag(view);
 
   el.addEventListener('click', (event) => {
     const actBtn = event.target.closest('[data-act]');
@@ -923,6 +1225,16 @@ function buildCellView(node, cell, afterEl = null) {
       runCell(cell.id, { advance: false });
       return;
     }
+    if (event.target.closest('.cell-select, .cell-lang, .cell-drag, .cell-footer')) {
+      setActiveCell(cell.id);
+      return;
+    }
+    const editable = event.target.closest('.monaco-editor, input, textarea, select, button, a');
+    if ((event.ctrlKey || event.metaKey) && !editable) {
+      event.preventDefault();
+      toggleCellSelection(cell.id);
+      return;
+    }
     setActiveCell(cell.id);
   });
 
@@ -931,21 +1243,32 @@ function buildCellView(node, cell, afterEl = null) {
 
   if (isCode) {
     setExecLabel(view);
+    const lang = normalizeCellLanguage(cell.language);
     view.editor = createCellEditor(view.editorEl, {
       value: cell.source || '',
-      language: 'python',
-      ariaLabel: 'Python code cell',
+      language: monacoLanguageFor(lang),
+      ariaLabel: `${cellLangOptionLabel(lang)} code cell`,
+      breakpoints: Array.isArray(cell.breakpoints) ? cell.breakpoints : [],
+      onBreakpointChange: (lines) => {
+        cell.breakpoints = Array.isArray(lines) ? lines : [];
+        markDirty();
+      },
       onFocus: () => setActiveCell(cell.id),
     });
     view.editor.onDidChangeModelContent(() => {
+      if (state.syncingEditor) return;
       cell.source = view.editor.getValue();
-      markDirty();
+      notifyCellEdited(cell, view);
     });
     renderCellOutputs(view);
     if (state.runningCells.has(cell.id)) startCellRunUi(view);
   } else {
     view.renderedEl.addEventListener('dblclick', () => beginMarkdownEdit(view));
     renderMarkdownCell(view);
+  }
+  if (state.selection.has(cell.id)) {
+    el.classList.add('selected');
+    if (view.selectEl) view.selectEl.checked = true;
   }
   return view;
 }
@@ -955,8 +1278,13 @@ function renderNotebook(node) {
   state.cellViews.clear();
   state.mdEditing.clear();
   state.activeCellId = null;
+  state.selection.clear();
+  closeFindBar();
   for (const cell of node.cells) buildCellView(node, cell, null);
   refreshNotebookMeta();
+  updateKernelChip();
+  applySelectionUi();
+  if (state.outlineOpen) renderOutline();
 }
 
 function renderMarkdownCell(view) {
@@ -974,8 +1302,9 @@ function renderMarkdownCell(view) {
         onFocus: () => setActiveCell(cell.id),
       });
       view.mdEditor.onDidChangeModelContent(() => {
+        if (state.syncingEditor) return;
         cell.source = view.mdEditor.getValue();
-        markDirty();
+        notifyCellEdited(cell, view);
       });
     }
     autoSizeCellEditor(view.mdEditor, view.editorEl);
@@ -1010,6 +1339,207 @@ function commitMarkdown(view) {
   state.mdEditing.delete(view.cell.id);
   renderMarkdownCell(view);
   markDirty();
+  sendCollabEdit(view.cell);
+  if (state.outlineOpen) renderOutline();
+}
+
+// ---- cell language / selection / drag / collaboration -----------------------
+
+function notifyCellEdited(cell, view) {
+  markDirty();
+  sendCollabEdit(cell);
+  if (state.outlineOpen) renderOutline();
+  if (state.find.open) refreshFind({ reveal: false, keepIndex: true });
+  if (view) flashRemoteEdit(view, 'local');
+}
+
+function setCellLanguage(view, language, { silent = false } = {}) {
+  const cell = view.cell;
+  if (!cell || cell.cell_type !== 'code') return;
+  const lang = normalizeCellLanguage(language);
+  cell.language = lang;
+  view.el.dataset.language = lang;
+  if (view.langEl && view.langEl.value !== lang) view.langEl.value = lang;
+  if (view.editor) {
+    if (typeof setEditorLanguage === 'function') setEditorLanguage(view.editor, monacoLanguageFor(lang));
+    if (view.editor.updateOptions) view.editor.updateOptions({ ariaLabel: `${cellLangOptionLabel(lang)} code cell` });
+  }
+  markDirty();
+  sendCollabEdit(cell);
+  if (state.outlineOpen) renderOutline();
+  if (!silent) toast(`${cellLangOptionLabel(lang)} cell.`, 'info', 1500);
+}
+
+function setupCellDrag(view) {
+  const el = view.el;
+  if (!view.dragEl) return;
+  view.dragEl.addEventListener('dragstart', (event) => {
+    state.drag.cellId = view.cell.id;
+    el.classList.add('dragging');
+    try {
+      event.dataTransfer.effectAllowed = 'move';
+      event.dataTransfer.setData('text/plain', view.cell.id);
+      if (event.dataTransfer.setDragImage) event.dataTransfer.setDragImage(el, 24, 24);
+    } catch (err) { /* ignore */ }
+    event.stopPropagation();
+  });
+  view.dragEl.addEventListener('dragend', () => {
+    state.drag.cellId = null;
+    state.drag.overId = null;
+    el.classList.remove('dragging');
+    clearDragMarkers();
+  });
+  el.addEventListener('dragover', (event) => {
+    if (!state.drag.cellId || state.drag.cellId === view.cell.id) return;
+    event.preventDefault();
+    try { event.dataTransfer.dropEffect = 'move'; } catch (err) { /* ignore */ }
+    const rect = el.getBoundingClientRect();
+    const position = event.clientY < rect.top + rect.height / 2 ? 'before' : 'after';
+    if (state.drag.overId !== view.cell.id) {
+      clearDragMarkers();
+      state.drag.overId = view.cell.id;
+    }
+    el.classList.toggle('drag-over-top', position === 'before');
+    el.classList.toggle('drag-over-bottom', position === 'after');
+    state.drag.position = position;
+  });
+  el.addEventListener('dragleave', (event) => {
+    if (event.relatedTarget && el.contains(event.relatedTarget)) return;
+    el.classList.remove('drag-over-top', 'drag-over-bottom');
+  });
+  el.addEventListener('drop', (event) => {
+    const draggedId = state.drag.cellId;
+    if (!draggedId || draggedId === view.cell.id) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const rect = el.getBoundingClientRect();
+    const position = event.clientY < rect.top + rect.height / 2 ? 'before' : 'after';
+    clearDragMarkers();
+    state.drag.cellId = null;
+    state.drag.overId = null;
+    reorderCell(draggedId, view.cell.id, position);
+  });
+}
+
+function clearDragMarkers() {
+  document.querySelectorAll('#cells .cell').forEach((node) => {
+    node.classList.remove('drag-over-top', 'drag-over-bottom');
+  });
+}
+
+function reorderCell(draggedId, targetId, position = 'before') {
+  const node = activeNotebook();
+  if (!node || draggedId === targetId) return;
+  const fromIdx = node.cells.findIndex((c) => c.id === draggedId);
+  const targetCell = node.cells.find((c) => c.id === targetId);
+  if (fromIdx < 0 || !targetCell) return;
+  const [moved] = node.cells.splice(fromIdx, 1);
+  let targetIdx = node.cells.indexOf(targetCell);
+  if (targetIdx < 0) targetIdx = node.cells.length - 1;
+  const insertIdx = targetIdx + (position === 'after' ? 1 : 0);
+  node.cells.splice(insertIdx, 0, moved);
+  const movedView = state.cellViews.get(draggedId);
+  const targetView = state.cellViews.get(targetId);
+  if (movedView && targetView) {
+    if (position === 'before') targetView.el.before(movedView.el);
+    else targetView.el.after(movedView.el);
+  }
+  markDirty();
+  if (state.outlineOpen) renderOutline();
+  if (state.find.open) refreshFind({ reveal: false, keepIndex: true });
+}
+
+function setCellSelected(cellId, selected) {
+  if (selected) state.selection.add(cellId);
+  else state.selection.delete(cellId);
+  applySelectionUi();
+}
+
+function toggleCellSelection(cellId) {
+  if (state.selection.has(cellId)) state.selection.delete(cellId);
+  else state.selection.add(cellId);
+  applySelectionUi();
+}
+
+function applySelectionUi() {
+  const node = activeNotebook();
+  if (node) {
+    const valid = new Set(node.cells.map((c) => c.id));
+    for (const id of Array.from(state.selection)) {
+      if (!valid.has(id)) state.selection.delete(id);
+    }
+  } else {
+    state.selection.clear();
+  }
+  for (const [id, view] of state.cellViews) {
+    const on = state.selection.has(id);
+    view.el.classList.toggle('selected', on);
+    if (view.selectEl) view.selectEl.checked = on;
+  }
+  const bar = $('multi-actions');
+  const count = $('multi-count');
+  if (!bar) return;
+  const n = state.selection.size;
+  bar.classList.toggle('hidden', n === 0);
+  if (count) count.textContent = `${n} cell${n === 1 ? '' : 's'} selected`;
+}
+
+function selectedCellsInOrder() {
+  const node = activeNotebook();
+  if (!node) return [];
+  return node.cells.filter((c) => state.selection.has(c.id));
+}
+
+async function runSelectedCells() {
+  const cells = selectedCellsInOrder();
+  if (!cells.length) return;
+  for (const cell of cells) {
+    if (cell.cell_type !== 'code') continue;
+    if (!findCellAnywhere(cell.id)) continue;
+    if (state.runningCells.has(cell.id)) continue;
+    const result = await runCell(cell.id, { advance: false });
+    if (!result || result.cancelled) break;
+  }
+}
+
+function duplicateSelectedCells() {
+  const node = activeNotebook();
+  if (!node) return;
+  const cells = selectedCellsInOrder();
+  if (!cells.length) return;
+  const newIds = [];
+  for (const cell of cells) {
+    const idx = node.cells.indexOf(cell);
+    const view = state.cellViews.get(cell.id);
+    if (idx < 0 || !view) continue;
+    const source = cellSourceValue(view);
+    const copy = createCell(cell.cell_type, source);
+    if (cell.cell_type === 'code') copy.language = normalizeCellLanguage(cell.language);
+    node.cells.splice(idx + 1, 0, copy);
+    buildCellView(node, copy, view.el);
+    newIds.push(copy.id);
+  }
+  state.selection.clear();
+  for (const id of newIds) state.selection.add(id);
+  refreshNotebookMeta();
+  applySelectionUi();
+  markDirty();
+  if (state.outlineOpen) renderOutline();
+}
+
+function deleteSelectedCells() {
+  const cells = selectedCellsInOrder();
+  if (!cells.length) return;
+  for (let i = cells.length - 1; i >= 0; i -= 1) {
+    deleteCell(cells[i].id);
+  }
+  state.selection.clear();
+  applySelectionUi();
+}
+
+function clearCellSelection() {
+  state.selection.clear();
+  applySelectionUi();
 }
 
 function focusCellView(view) {
@@ -1051,6 +1581,8 @@ function addCellAfter(view, type) {
   const newView = buildCellView(node, cell, view ? view.el : null);
   refreshNotebookMeta();
   markDirty();
+  if (state.outlineOpen) renderOutline();
+  if (state.find.open) refreshFind({ reveal: false, keepIndex: true });
   setActiveCell(cell.id);
   setTimeout(() => {
     if (cell.cell_type === 'code') {
@@ -1072,6 +1604,8 @@ function addCellAtEnd(type) {
   const newView = buildCellView(node, cell, cellsEl.lastElementChild);
   refreshNotebookMeta();
   markDirty();
+  if (state.outlineOpen) renderOutline();
+  if (state.find.open) refreshFind({ reveal: false, keepIndex: true });
   setActiveCell(cell.id);
   setTimeout(() => {
     if (type === 'code') {
@@ -1164,10 +1698,15 @@ function duplicateCell(view) {
   if (idx < 0) return;
   const source = cellSourceValue(view);
   const copy = createCell(view.cell.cell_type, source);
+  if (copy.cell_type === 'code') {
+    copy.language = normalizeCellLanguage(view.cell.language);
+    if (Array.isArray(view.cell.breakpoints)) copy.breakpoints = view.cell.breakpoints.slice();
+  }
   node.cells.splice(idx + 1, 0, copy);
   const newView = buildCellView(node, copy, view.el);
   refreshNotebookMeta();
   markDirty();
+  if (state.outlineOpen) renderOutline();
   setActiveCell(copy.id);
   newView.el.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
 }
@@ -1198,9 +1737,12 @@ function splitCell(view) {
   const first = lines.slice(0, splitIndex).join('\n');
   const second = lines.slice(splitIndex).join('\n');
   const nextCell = createCell(cell.cell_type, second);
+  if (nextCell.cell_type === 'code') nextCell.language = normalizeCellLanguage(cell.language);
   node.cells.splice(idx + 1, 0, nextCell);
   if (isCode) {
-    view.editor.setValue(first);
+    state.syncingEditor = true;
+    try { view.editor.setValue(first); } finally { state.syncingEditor = false; }
+    cell.source = first;
   } else {
     cell.source = first;
     state.mdEditing.delete(cell.id);
@@ -1213,6 +1755,8 @@ function splitCell(view) {
   const newView = buildCellView(node, nextCell, view.el);
   refreshNotebookMeta();
   markDirty();
+  if (state.outlineOpen) renderOutline();
+  if (state.find.open) refreshFind({ reveal: false, keepIndex: true });
   setActiveCell(nextCell.id);
   newView.el.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
 }
@@ -1265,6 +1809,7 @@ function mergeCellWithNext(view) {
   }
   node.cells.splice(idx + 1, 1);
   state.mdEditing.delete(nextCell.id);
+  state.selection.delete(nextCell.id);
   if (nextView) {
     try {
       if (nextView.editor) nextView.editor.dispose();
@@ -1275,6 +1820,9 @@ function mergeCellWithNext(view) {
   }
   refreshNotebookMeta();
   markDirty();
+  applySelectionUi();
+  if (state.outlineOpen) renderOutline();
+  if (state.find.open) refreshFind({ reveal: false, keepIndex: true });
   setActiveCell(cell.id);
   view.el.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
 }
@@ -1295,6 +1843,8 @@ function moveCell(view, dir) {
     if (next) next.after(view.el);
   }
   markDirty();
+  if (state.outlineOpen) renderOutline();
+  if (state.find.open) refreshFind({ reveal: false, keepIndex: true });
 }
 
 function deleteCell(cellId) {
@@ -1317,8 +1867,12 @@ function deleteCell(cellId) {
   }
   if (state.activeCellId === cellId) state.activeCellId = null;
   if (state.stdin && state.stdin.cellId === cellId) removeStdinRow();
+  state.selection.delete(cellId);
+  applySelectionUi();
   refreshNotebookMeta();
   markDirty();
+  if (state.outlineOpen) renderOutline();
+  if (state.find.open) refreshFind({ reveal: false, keepIndex: true });
 }
 
 function resetExecutionCounts() {
@@ -1426,7 +1980,7 @@ function handleStdinRequest(cellId) {
 
 // ---- running cells ----------------------------------------------------------
 
-function handleStream(cellId, text) {
+function handleStream(cellId, text, name = 'stdout') {
   if (typeof cellId === 'string' && cellId.startsWith(SCRIPT_PREFIX)) {
     if (state.fileRun.active && state.fileRun.cellId === cellId && state.fileRun.liveEl) {
       state.fileRun.liveEl.textContent += stripAnsi(text);
@@ -1438,8 +1992,11 @@ function handleStream(cellId, text) {
     return;
   }
   const view = state.cellViews.get(cellId);
-  if (view && view.liveEl) {
-    view.liveEl.textContent += stripAnsi(text);
+  if (!view) return;
+  const target = name === 'stderr' ? (view.liveErrEl || view.liveEl) : (view.liveEl || view.liveErrEl);
+  if (target) {
+    target.textContent += stripAnsi(text);
+    if (name === 'stderr' && view.liveErrEl) view.liveErrEl.classList.add('has-stderr');
   }
 }
 
@@ -1465,11 +2022,16 @@ function handleRunFinished(result) {
   const view = state.cellViews.get(cellId);
   if (view) {
     view.liveEl = null;
+    view.liveErrEl = null;
     view.el.classList.remove('running');
     view.runBtn.disabled = false;
     view.runBtn.innerHTML = icon('play', 15);
     view.execEl.textContent = view.cell.execution_count != null ? `[${view.cell.execution_count}]` : '[ ]';
     renderCellOutputs(view);
+  }
+  if (state.debug.active && state.debug.cellId === cellId) {
+    hideDebugBar();
+    state.debug.cellId = cellId;
   }
   if (result.fsFiles) applyFsFiles(result.fsFiles);
 }
@@ -1506,24 +2068,78 @@ async function runCell(cellId, opts = {}) {
     return { cellId, ok: true, outputs: [], executionCount: 0, cancelled: false, fsFiles: {} };
   }
 
+  const kernelId = loc.notebook ? notebookKernelId(loc.notebook) : 'default';
+  const language = normalizeCellLanguage(cell.language);
+  const cellNumber = loc.notebook && Array.isArray(loc.notebook.cells)
+    ? loc.notebook.cells.indexOf(cell) + 1
+    : 1;
+  const filename = `<cell ${cellNumber}>`;
   const files = collectFilesMap(state.workspace.root);
   let result;
-  try {
-    result = await state.runtime.run({ cellId, code: cell.source, files });
-  } catch (err) {
-    result = {
-      cellId,
-      ok: false,
-      cancelled: false,
-      outputs: [{
-        output_type: 'error',
-        ename: 'RuntimeError',
-        evalue: String((err && err.message) || err),
-        traceback: [String((err && err.message) || err)],
-      }],
-      executionCount: 0,
-      fsFiles: {},
-    };
+  if (language === 'javascript') {
+    const executionCount = state.runtime ? state.runtime.nextExecutionCount(kernelId) : 0;
+    try {
+      const jsResult = await runJavaScriptCell(cell.source, { executionCount, globalScope: window });
+      result = {
+        cellId,
+        kernelId,
+        ok: !!jsResult.ok,
+        cancelled: false,
+        outputs: jsResult.outputs || [],
+        executionCount: jsResult.executionCount || executionCount,
+        durationMs: jsResult.durationMs || 0,
+        fsFiles: {},
+      };
+    } catch (err) {
+      result = {
+        cellId,
+        kernelId,
+        ok: false,
+        cancelled: false,
+        outputs: [{
+          output_type: 'error',
+          ename: (err && err.name) || 'Error',
+          evalue: String((err && err.message) || err),
+          traceback: [String((err && err.stack) || (err && err.message) || err)],
+        }],
+        executionCount,
+        durationMs: 0,
+        fsFiles: {},
+      };
+    }
+  } else {
+    const debugActive = !!opts.debug && state.debug.active && state.debug.cellId === cellId;
+    const breakpoints = debugActive
+      ? (Array.isArray(opts.breakpoints) ? opts.breakpoints : (view && view.editor ? getEditorBreakpoints(view.editor) : (cell.breakpoints || [])))
+      : [];
+    try {
+      result = await state.runtime.run({
+        cellId,
+        kernelId,
+        language,
+        code: cell.source,
+        files,
+        filename,
+        debug: debugActive,
+        debugStep: debugActive && breakpoints.length === 0,
+        breakpoints,
+      });
+    } catch (err) {
+      result = {
+        cellId,
+        kernelId,
+        ok: false,
+        cancelled: false,
+        outputs: [{
+          output_type: 'error',
+          ename: 'RuntimeError',
+          evalue: String((err && err.message) || err),
+          traceback: [String((err && err.message) || err)],
+        }],
+        executionCount: 0,
+        fsFiles: {},
+      };
+    }
   }
   handleRunFinished(result);
   if (result.hardRestart) {
@@ -1628,6 +2244,8 @@ function showEmpty() {
   disposeCellViews();
   disposeFileView();
   state.activeCellId = null;
+  closeFindBar();
+  if (state.debug.active && !state.debug.paused) hideDebugBar();
   $('notebook-view').classList.add('hidden');
   $('file-view').classList.add('hidden');
   $('empty-view').classList.remove('hidden');
@@ -1637,12 +2255,19 @@ function showEmpty() {
   title.placeholder = 'No file open';
   $('doc-kind').textContent = '';
   if (state.workspace) state.workspace.activeFileId = null;
+  updateKernelChip();
+  if (state.collab) state.collab.setNotebook(null);
+  if (state.outlineOpen) renderOutline();
 }
 
 function showNode(node) {
   disposeCellViews();
   disposeFileView();
   state.activeCellId = null;
+  state.selection.clear();
+  applySelectionUi();
+  closeFindBar();
+  if (state.debug.active && !state.debug.paused) hideDebugBar();
   $('notebook-view').classList.add('hidden');
   $('file-view').classList.add('hidden');
   $('empty-view').classList.add('hidden');
@@ -1660,6 +2285,9 @@ function showNode(node) {
     $('file-view').classList.remove('hidden');
     openFileView(node);
   }
+  updateKernelChip();
+  if (state.collab) state.collab.setNotebook(node.type === 'notebook' ? node.id : null);
+  if (state.outlineOpen) renderOutline();
 }
 
 function openNode(id) {
@@ -1681,6 +2309,7 @@ function disposeFileView() {
     } catch (err) {
       /* disposed */
     }
+    state.fileView.grid = null;
     state.fileView = null;
   }
   const host = $('file-editor');
@@ -1771,7 +2400,29 @@ function toggleCsvView() {
     note.textContent = `${parsed.rows.length} row${parsed.rows.length === 1 ? '' : 's'}${parsed.truncated && total > parsed.rows.length ? ` of ${total}` : ''} × ${parsed.headers.length} column${parsed.headers.length === 1 ? '' : 's'} · delimiter ${delimLabel}${parsed.truncated ? ' · truncated' : ''}`;
     const tableHost = document.createElement('div');
     csvView.append(note, tableHost);
-    buildDataTable(tableHost, parsed.headers, parsed.rows);
+    const readOnly = !!parsed.truncated;
+    if (readOnly) {
+      const roNote = document.createElement('div');
+      roNote.className = 'grid-readonly-note';
+      roNote.textContent = 'Large file truncated for preview — editing is disabled. Open the editor view to edit the raw text.';
+      csvView.appendChild(roNote);
+    }
+    fv.grid = renderEditableGrid(tableHost, parsed.headers, parsed.rows, {
+      delimiter: parsed.delimiter || ',',
+      readOnly,
+      onChange: (csvText) => {
+        fv.node.content = csvText;
+        if (fv.editor) {
+          state.syncingEditor = true;
+          try {
+            if (fv.editor.getValue() !== csvText) fv.editor.setValue(csvText);
+          } finally {
+            state.syncingEditor = false;
+          }
+        }
+        markDirty();
+      },
+    });
     fv.csvMode = true;
     editorHost.classList.add('hidden');
     csvView.classList.remove('hidden');
@@ -2558,10 +3209,13 @@ async function submitRepl() {
   scrollReplToBottom();
 
   const files = collectFilesMap(state.workspace.root);
+  const replNotebook = activeNotebook();
+  const replKernelId = replNotebook ? notebookKernelId(replNotebook) : 'default';
   let result;
   try {
     result = await state.runtime.run({
       cellId,
+      kernelId: replKernelId,
       code,
       filename: '<repl>',
       files,
@@ -2696,6 +3350,9 @@ function insertCodeCell(code) {
   const newView = buildCellView(node, cell, afterEl);
   refreshNotebookMeta();
   markDirty();
+  sendCollabEdit(cell);
+  if (state.outlineOpen) renderOutline();
+  if (state.find.open) refreshFind({ reveal: false, keepIndex: true });
   setActiveCell(cell.id);
   setTimeout(() => {
     if (newView.editor) newView.editor.focus();
@@ -3011,6 +3668,14 @@ function paletteCommands() {
     { group: 'Tools', label: 'Code snippets', hint: '', icon: 'snippet', run: openSnippetsModal },
     { group: 'Tools', label: 'Variable inspector', hint: 'Ctrl+Shift+E', icon: 'variable', run: openInspectorModal },
     { group: 'Tools', label: 'Python REPL', hint: '', icon: 'terminal', run: openRepl },
+    { group: 'Notebook', label: 'Find & replace in notebook', hint: 'Ctrl+F', icon: 'search', run: openFindBar },
+    { group: 'Notebook', label: 'Toggle notebook outline', hint: '', icon: 'notebook', run: () => toggleOutline() },
+    { group: 'Notebook', label: 'Debug active cell', hint: 'Ctrl+Shift+D', icon: 'play', run: () => startDebugCell() },
+    { group: 'Notebook', label: 'Restart notebook kernel', hint: '', icon: 'restart', run: restartNotebookKernel },
+    { group: 'Tools', label: 'Run workspace tests', hint: 'Ctrl+Shift+T', icon: 'check', run: openTestsModal },
+    { group: 'Tools', label: 'AI assistant (BYOK)', hint: 'Ctrl+Shift+A', icon: 'sparkles', run: openAssistantModal },
+    { group: 'Tools', label: 'Sync local folder', hint: '', icon: 'refresh', run: folderSyncFlow },
+    { group: 'Tools', label: "What's new", hint: '', icon: 'info', run: openWhatsNewModal },
     { group: 'Tools', label: 'Live preview server', hint: 'Ctrl+Shift+L', icon: 'live', run: openLiveModal },
     { group: 'Tools', label: 'Push to GitHub', hint: 'Ctrl+Shift+G', icon: 'github', run: openGithubModal },
     { group: 'Tools', label: 'Packages & libraries', hint: '', icon: 'packages', run: openPackagesModal },
@@ -3612,6 +4277,9 @@ function renderGhConnected() {
     pushStatus.className = 'modal-status';
   }
   closeGhPermission();
+  ghPullReset();
+  const pullBranch = $('gh-pull-branch');
+  if (pullBranch) pullBranch.value = cfg.branch || info.defaultBranch || 'main';
   updateGhPlan();
 }
 
@@ -3854,6 +4522,7 @@ function disconnectGithub() {
   ghClearStorage();
   state.gh = { client: null, info: null, config: null, plan: null, pending: null };
   closeGhPermission();
+  ghPullReset();
   $('gh-push-panel').classList.add('hidden');
   $('gh-connect-panel').classList.remove('hidden');
   $('gh-token').value = '';
@@ -4009,6 +4678,9 @@ const MODAL_IDS = [
   'modal-snippets',
   'modal-inspector',
   'modal-shortcuts',
+  'modal-tests',
+  'modal-assistant',
+  'modal-whatsnew',
 ];
 
 function closeModal(id) {
@@ -4029,6 +4701,7 @@ function closeModal(id) {
     clearTimeout(state.search.timer);
     state.search.timer = null;
   }
+  if (id === 'modal-whatsnew') markVersionSeen(CONFIG.appVersion);
   el.classList.add('hidden');
 }
 
@@ -4080,6 +4753,24 @@ function runMoreAction(action) {
     case 'repl':
       openRepl();
       break;
+    case 'find':
+      openFindBar();
+      break;
+    case 'outline':
+      toggleOutline(true);
+      break;
+    case 'tests':
+      openTestsModal();
+      break;
+    case 'assistant':
+      openAssistantModal();
+      break;
+    case 'folder-sync':
+      folderSyncFlow();
+      break;
+    case 'whatsnew':
+      openWhatsNewModal();
+      break;
     case 'backup':
       backupWorkspaceZip();
       break;
@@ -4105,6 +4796,1604 @@ function runMoreAction(action) {
 
 function openShortcutsModal() {
   $('modal-shortcuts').classList.remove('hidden');
+}
+
+// ---- notebook outline -------------------------------------------------------
+
+function toggleOutline(force) {
+  const next = force === undefined ? !state.outlineOpen : !!force;
+  if (next && !activeNotebook()) {
+    toast('Open a notebook to see its outline.', 'info', 2200);
+    return;
+  }
+  state.outlineOpen = next;
+  const panel = $('outline-panel');
+  const btn = $('btn-outline');
+  if (panel) panel.classList.toggle('hidden', !next);
+  if (btn) btn.setAttribute('aria-pressed', next ? 'true' : 'false');
+  if (next) renderOutline();
+}
+
+function renderOutline() {
+  const list = $('outline-list');
+  if (!list) return;
+  const node = activeNotebook();
+  list.innerHTML = '';
+  if (!node) return;
+  const items = extractOutline(node.cells);
+  if (!items.length) {
+    const empty = document.createElement('div');
+    empty.className = 'outline-empty';
+    empty.textContent = 'No headings or code cells yet.';
+    list.appendChild(empty);
+    return;
+  }
+  for (const item of items) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `outline-item outline-${item.kind} outline-level-${item.level || 0}`;
+    btn.dataset.cellId = item.cellId;
+    if (item.kind === 'heading') {
+      btn.style.paddingLeft = `${10 + (item.level - 1) * 12}px`;
+      btn.textContent = item.text;
+      btn.title = `Heading · level ${item.level} · line ${item.line}`;
+    } else {
+      const badge = document.createElement('span');
+      badge.className = 'outline-lang';
+      badge.textContent = item.language === 'javascript' ? 'JS' : item.language.toUpperCase();
+      const text = document.createElement('span');
+      text.className = 'outline-code-text';
+      text.textContent = item.text;
+      btn.append(badge, text);
+      btn.title = `Code cell ${item.index + 1}`;
+    }
+    if (item.cellId === state.activeCellId) btn.classList.add('active');
+    list.appendChild(btn);
+  }
+}
+
+function jumpToOutlineItem(cellId) {
+  const view = state.cellViews.get(cellId);
+  if (!view) return;
+  setActiveCell(cellId);
+  view.el.scrollIntoView({ block: 'start', behavior: 'smooth' });
+  view.el.classList.add('outline-flash');
+  setTimeout(() => view.el.classList.remove('outline-flash'), 700);
+  const list = $('outline-list');
+  if (list) {
+    list.querySelectorAll('.outline-item').forEach((el) => {
+      el.classList.toggle('active', el.dataset.cellId === cellId);
+    });
+  }
+}
+
+// ---- find & replace in notebook --------------------------------------------
+
+function openFindBar() {
+  if (!activeNotebook()) {
+    toast('Open a notebook to find and replace.', 'info', 2200);
+    return;
+  }
+  state.find.open = true;
+  const bar = $('find-bar');
+  if (bar) bar.classList.remove('hidden');
+  const input = $('find-input');
+  if (input) {
+    input.focus();
+    input.select();
+  }
+  if (input && input.value.trim()) refreshFind({ reveal: true, keepIndex: false });
+}
+
+function closeFindBar() {
+  state.find.open = false;
+  state.find.matches = [];
+  state.find.index = -1;
+  state.find.error = '';
+  state.find.truncated = false;
+  const bar = $('find-bar');
+  if (bar) bar.classList.add('hidden');
+  const count = $('find-count');
+  if (count) {
+    count.textContent = '';
+    count.classList.remove('find-error');
+  }
+}
+
+function currentFindOpts() {
+  return {
+    caseSensitive: !!($('find-case') && $('find-case').checked),
+    regex: !!($('find-regex') && $('find-regex').checked),
+  };
+}
+
+function updateFindCount() {
+  const count = $('find-count');
+  if (!count) return;
+  const f = state.find;
+  if (f.error) {
+    count.textContent = f.error;
+    count.classList.add('find-error');
+    return;
+  }
+  count.classList.remove('find-error');
+  if (!f.query) {
+    count.textContent = '';
+    return;
+  }
+  if (!f.matches.length) {
+    count.textContent = 'No matches';
+    return;
+  }
+  count.textContent = `${f.index + 1} of ${f.matches.length}${f.truncated ? '+' : ''}`;
+}
+
+function refreshFind({ reveal = false, keepIndex = false } = {}) {
+  if (!state.find.open) return;
+  const node = activeNotebook();
+  const input = $('find-input');
+  const query = input ? input.value : '';
+  const opts = currentFindOpts();
+  state.find.query = query;
+  state.find.opts = opts;
+  if (!node) {
+    state.find.matches = [];
+    state.find.index = -1;
+    updateFindCount();
+    return;
+  }
+  const invalid = validateQuery(query, opts);
+  if (invalid) {
+    state.find.matches = [];
+    state.find.index = -1;
+    state.find.error = invalid;
+    state.find.truncated = false;
+    updateFindCount();
+    return;
+  }
+  const res = findInCells(node.cells, query, opts);
+  state.find.matches = res.matches;
+  state.find.truncated = !!res.truncated;
+  state.find.error = res.error || '';
+  if (!res.matches.length) {
+    state.find.index = -1;
+    updateFindCount();
+    return;
+  }
+  if (keepIndex && state.find.index >= 0) {
+    if (state.find.index >= res.matches.length) state.find.index = res.matches.length - 1;
+  } else {
+    state.find.index = 0;
+  }
+  updateFindCount();
+  if (reveal) gotoFindMatch(state.find.index);
+}
+
+function gotoFindMatch(index) {
+  const f = state.find;
+  if (!f.matches.length) return;
+  const total = f.matches.length;
+  f.index = ((index % total) + total) % total;
+  updateFindCount();
+  const match = f.matches[f.index];
+  const loc = findCellAnywhere(match.cellId);
+  const node = activeNotebook();
+  if (!loc || !node || loc.notebook.id !== node.id) return;
+  const view = state.cellViews.get(match.cellId);
+  if (!view) return;
+  view.el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  const isCode = view.cell.cell_type === 'code';
+  let editor = null;
+  if (isCode) {
+    editor = view.editor;
+  } else {
+    if (!state.mdEditing.has(view.cell.id)) beginMarkdownEdit(view);
+    editor = view.mdEditor;
+  }
+  const monaco = window.monaco;
+  if (editor && monaco && monaco.Range && editor.getModel) {
+    const model = editor.getModel();
+    if (model) {
+      const start = model.getPositionAt(match.start);
+      const end = model.getPositionAt(match.end);
+      const range = new monaco.Range(start.lineNumber, start.column, end.lineNumber, end.column);
+      try {
+        editor.setSelection(range);
+        if (editor.revealRangeInCenterIfOutsideViewport) editor.revealRangeInCenterIfOutsideViewport(range);
+        else if (editor.revealRangeInCenter) editor.revealRangeInCenter(range);
+      } catch (err) { /* editor may be disposed */ }
+    }
+  }
+}
+
+function findNext() {
+  if (!state.find.open) return;
+  if (!state.find.matches.length) {
+    refreshFind({ reveal: true });
+    return;
+  }
+  gotoFindMatch(state.find.index + 1);
+}
+
+function findPrev() {
+  if (!state.find.open || !state.find.matches.length) return;
+  gotoFindMatch(state.find.index - 1);
+}
+
+function applyCellSource(cellId, source, { fromRemote = false } = {}) {
+  const loc = findCellAnywhere(cellId);
+  if (!loc) return false;
+  const cell = loc.cell;
+  const text = String(source == null ? '' : source);
+  if (cell.source === text && !fromRemote) return false;
+  cell.source = text;
+  const view = state.cellViews.get(cellId);
+  if (view) {
+    state.syncingEditor = true;
+    try {
+      if (cell.cell_type === 'code' && view.editor) {
+        if (view.editor.getValue() !== text) view.editor.setValue(text);
+      } else if (cell.cell_type !== 'code') {
+        if (state.mdEditing.has(cellId) && view.mdEditor) {
+          if (view.mdEditor.getValue() !== text) view.mdEditor.setValue(text);
+        } else {
+          renderMarkdownCell(view);
+        }
+      }
+    } finally {
+      state.syncingEditor = false;
+    }
+  }
+  markDirty();
+  if (!fromRemote) sendCollabEdit(cell);
+  if (state.outlineOpen) renderOutline();
+  return true;
+}
+
+function replaceCurrentMatch() {
+  const f = state.find;
+  if (!f.matches.length || f.index < 0) {
+    toast('No match to replace.', 'info', 1600);
+    return;
+  }
+  const match = f.matches[f.index];
+  const loc = findCellAnywhere(match.cellId);
+  if (!loc) return;
+  const replacement = $('replace-input') ? $('replace-input').value : '';
+  const next = replaceMatchInSource(loc.cell.source, match, replacement, f.opts);
+  applyCellSource(match.cellId, next);
+  refreshFind({ reveal: true, keepIndex: true });
+}
+
+function replaceAllMatches() {
+  const node = activeNotebook();
+  if (!node) return;
+  const input = $('find-input');
+  const query = input ? input.value : '';
+  const opts = currentFindOpts();
+  const invalid = validateQuery(query, opts);
+  if (invalid) {
+    toast(invalid, 'error', 2200);
+    return;
+  }
+  if (!query) return;
+  const replacement = $('replace-input') ? $('replace-input').value : '';
+  const res = replaceAllInCells(node.cells, query, replacement, opts);
+  if (!res.total) {
+    toast('No matches to replace.', 'info', 1600);
+    return;
+  }
+  for (const update of res.updates) applyCellSource(update.cellId, update.source);
+  refreshFind({ reveal: false, keepIndex: false });
+  toast(`Replaced ${res.total} match${res.total === 1 ? '' : 'es'}.`, 'success', 2200);
+}
+
+// ---- collaboration ----------------------------------------------------------
+
+function setupCollab() {
+  if (state.collab) return;
+  if (typeof BroadcastChannel === 'undefined') return;
+  try {
+    const name = loadDisplayName();
+    state.collab = createCollabClient({
+      sessionId: state.tabId,
+      name,
+      channelName: 'pyforge-collab',
+      onPresence: (peers) => renderPresence(peers),
+      onEdit: (edit) => handleRemoteEdit(edit),
+    });
+    state.collab.start();
+    const node = activeNotebook();
+    if (node) state.collab.setNotebook(node.id);
+  } catch (err) {
+    state.collab = null;
+  }
+}
+
+function renderPresence(peers) {
+  const bar = $('presence-bar');
+  const list = $('presence-list');
+  if (!bar || !list) return;
+  const arr = Array.isArray(peers) ? peers : [];
+  state.presence = arr;
+  list.innerHTML = '';
+  if (arr.length <= 1) {
+    bar.classList.add('hidden');
+    return;
+  }
+  bar.classList.remove('hidden');
+  const active = activeNotebook();
+  for (const peer of arr) {
+    const chip = document.createElement('button');
+    chip.type = 'button';
+    chip.className = `presence-chip${peer.self ? ' self' : ''}`;
+    if (peer.notebookId && (!active || peer.notebookId !== active.id)) chip.classList.add('elsewhere');
+    chip.dataset.session = peer.sessionId || '';
+    const dot = document.createElement('span');
+    dot.className = 'presence-dot';
+    dot.style.background = peer.color || '#5b6cff';
+    const nm = document.createElement('span');
+    nm.className = 'presence-name';
+    nm.textContent = peer.self ? `${peer.name} (you)` : peer.name;
+    chip.append(dot, nm);
+    chip.title = peer.self
+      ? 'Click to change your display name'
+      : (peer.notebookId && active && peer.notebookId !== active.id ? 'Viewing another notebook' : 'Live collaborator in this notebook');
+    list.appendChild(chip);
+  }
+}
+
+function sendCollabEdit(cell) {
+  if (!state.collab || !cell) return;
+  const node = activeNotebook();
+  if (!node) return;
+  try {
+    state.collab.sendEdit({ notebookId: node.id, cellId: cell.id, source: cell.source });
+  } catch (err) { /* channel closed */ }
+}
+
+function flashRemoteEdit(view, kind, color = '', name = '') {
+  if (!view || !view.el) return;
+  if (kind === 'local') {
+    view.el.classList.add('local-edit');
+    clearTimeout(view._localFlashTimer);
+    view._localFlashTimer = setTimeout(() => view.el.classList.remove('local-edit'), 260);
+    return;
+  }
+  view.el.classList.add('remote-edit');
+  if (color) view.el.style.setProperty('--remote-color', color);
+  else view.el.style.removeProperty('--remote-color');
+  if (name) view.el.dataset.remoteEditor = name;
+  else delete view.el.dataset.remoteEditor;
+  clearTimeout(view._remoteFlashTimer);
+  view._remoteFlashTimer = setTimeout(() => {
+    view.el.classList.remove('remote-edit');
+    delete view.el.dataset.remoteEditor;
+  }, 900);
+}
+
+function handleRemoteEdit(edit) {
+  if (!edit || !edit.cellId) return;
+  if (edit.from === state.tabId) return;
+  const loc = findCellAnywhere(edit.cellId);
+  if (!loc) return;
+  if (edit.notebookId && loc.notebook.id !== edit.notebookId) return;
+  if (loc.cell.source === edit.source) return;
+  loc.cell.source = edit.source;
+  const view = state.cellViews.get(edit.cellId);
+  if (view) {
+    state.syncingEditor = true;
+    try {
+      if (loc.cell.cell_type === 'code' && view.editor) {
+        if (view.editor.getValue() !== edit.source) view.editor.setValue(edit.source);
+      } else if (loc.cell.cell_type !== 'code') {
+        if (state.mdEditing.has(edit.cellId) && view.mdEditor) {
+          if (view.mdEditor.getValue() !== edit.source) view.mdEditor.setValue(edit.source);
+        } else {
+          renderMarkdownCell(view);
+        }
+      }
+    } finally {
+      state.syncingEditor = false;
+    }
+    flashRemoteEdit(view, 'remote', edit.color, edit.name);
+  }
+  markDirty();
+  if (state.outlineOpen) renderOutline();
+  if (state.find.open) refreshFind({ reveal: false, keepIndex: true });
+}
+
+async function renameCollabSelf() {
+  if (!state.collab) return;
+  const current = state.collab.name;
+  const raw = await openDialog({
+    mode: 'prompt',
+    title: 'Display name',
+    label: 'Shown to other tabs in this browser',
+    value: current,
+    confirmText: 'Save',
+    validate: (v) => (String(v || '').trim() ? null : 'Enter a name.'),
+  });
+  if (raw == null) return;
+  const clean = saveDisplayName(raw);
+  state.collab.setName(clean);
+  renderPresence(state.collab.peers());
+}
+
+// ---- debugger ---------------------------------------------------------------
+
+function evaluateDebugSupport() {
+  if (!state.runtime || state.runtime.state === 'error') {
+    toast('The Python runtime is not running.', 'error', 2600);
+    return false;
+  }
+  if (typeof SharedArrayBuffer === 'undefined' || !state.runtime.debugCtl) {
+    toast('The debugger needs cross-origin isolation (SharedArrayBuffer). Serve the app with the bundled server or service worker.', 'error', 4600);
+    return false;
+  }
+  if (!window.crossOriginIsolated) {
+    toast('The debugger needs a cross-origin isolated page. Reload after the service worker installs.', 'error', 4600);
+    return false;
+  }
+  return true;
+}
+
+function debugStatusLabel() {
+  return 'Paused';
+}
+
+function renderDebugLocals(locals) {
+  const box = $('debug-locals');
+  if (!box) return;
+  box.innerHTML = '';
+  const entries = Object.entries(locals && typeof locals === 'object' ? locals : {});
+  if (!entries.length) {
+    const empty = document.createElement('span');
+    empty.className = 'debug-empty';
+    empty.textContent = 'No locals in scope.';
+    box.appendChild(empty);
+    return;
+  }
+  for (const [name, info] of entries.slice(0, 60)) {
+    const chip = document.createElement('span');
+    chip.className = 'debug-var';
+    const key = document.createElement('span');
+    key.className = 'debug-var-name';
+    key.textContent = name;
+    const val = document.createElement('span');
+    val.className = 'debug-var-val';
+    const type = info && info.type ? String(info.type) : '';
+    const repr = info && info.repr != null ? String(info.repr) : String(info);
+    val.textContent = `${repr}${type ? ` : ${type}` : ''}`;
+    val.title = `${name}: ${repr}${type ? ` (${type})` : ''}`;
+    chip.append(key, val);
+    box.appendChild(chip);
+  }
+}
+
+function updateDebugButtons() {
+  const paused = !!(state.debug.active && state.debug.paused);
+  const stepBtn = $('btn-debug-step');
+  const contBtn = $('btn-debug-continue');
+  const stopBtn = $('btn-debug-stop');
+  if (stepBtn) stepBtn.disabled = !paused;
+  if (contBtn) contBtn.disabled = !paused;
+  if (stopBtn) stopBtn.disabled = !state.debug.active;
+}
+
+function showDebugBar() {
+  const bar = $('debug-bar');
+  if (bar) bar.classList.remove('hidden');
+}
+
+function hideDebugBar() {
+  const bar = $('debug-bar');
+  if (bar) bar.classList.add('hidden');
+  const loc = $('debug-location');
+  const line = $('debug-line');
+  const locals = $('debug-locals');
+  if (loc) loc.textContent = '';
+  if (line) line.textContent = '';
+  if (locals) locals.innerHTML = '';
+  state.debug = { active: false, paused: false, cellId: null, lineno: 0, filename: '', line: '', locals: {}, step: false };
+  updateDebugButtons();
+}
+
+async function startDebugCell(cellId = null) {
+  if (!evaluateDebugSupport()) return;
+  const node = activeNotebook();
+  if (!node) {
+    toast('Open a notebook to debug a cell.', 'info', 2200);
+    return;
+  }
+  let target = cellId || state.activeCellId;
+  let cell = target ? node.cells.find((c) => c.id === target) : null;
+  if (!cell || cell.cell_type !== 'code') {
+    cell = node.cells.find((c) => c.cell_type === 'code');
+    target = cell ? cell.id : null;
+  }
+  if (!cell) {
+    toast('This notebook has no code cells to debug.', 'info', 2200);
+    return;
+  }
+  if (normalizeCellLanguage(cell.language) === 'javascript') {
+    toast('Debugging JavaScript cells is not supported — use browser devtools.', 'info', 2800);
+    return;
+  }
+  if (state.runningCells.has(cell.id)) {
+    toast('Wait for this cell to finish before debugging it.', 'info', 2200);
+    return;
+  }
+  const view = state.cellViews.get(cell.id);
+  const breakpoints = view && view.editor ? getEditorBreakpoints(view.editor) : (cell.breakpoints || []);
+  state.debug = {
+    active: true,
+    paused: false,
+    cellId: cell.id,
+    lineno: 0,
+    filename: '',
+    line: '',
+    locals: {},
+    step: true,
+  };
+  showDebugBar();
+  updateDebugButtons();
+  const location = $('debug-location');
+  const lineEl = $('debug-line');
+  if (location) location.textContent = 'Starting debugger…';
+  if (lineEl) lineEl.textContent = breakpoints.length ? `breakpoints: ${breakpoints.join(', ')}` : 'stepping from line 1';
+  const locals = $('debug-locals');
+  if (locals) locals.innerHTML = '';
+  await runCell(cell.id, { advance: false, debug: true, breakpoints });
+}
+
+function handleDebugPause(payload) {
+  if (!payload) return;
+  const d = state.debug;
+  d.active = true;
+  d.paused = true;
+  d.cellId = payload.cellId || d.cellId;
+  d.filename = payload.filename || '';
+  d.lineno = payload.lineno || 0;
+  d.line = payload.line || '';
+  d.locals = payload.locals && typeof payload.locals === 'object' ? payload.locals : {};
+  showDebugBar();
+  const loc = $('debug-location');
+  if (loc) loc.textContent = `${d.filename || '<cell>'}:${d.lineno}`;
+  const lineEl = $('debug-line');
+  if (lineEl) lineEl.textContent = d.line || '';
+  renderDebugLocals(d.locals);
+  updateDebugButtons();
+  const view = state.cellViews.get(d.cellId);
+  if (view && d.lineno > 0 && view.editor && view.editor.revealLineInCenter) {
+    try { view.editor.revealLineInCenter(d.lineno); } catch (err) { /* ignore */ }
+  }
+}
+
+function debugStep() {
+  if (!state.debug.active || !state.debug.paused) return;
+  if (!state.runtime || !state.runtime.debugCommand(DEBUG_CMD_STEP)) {
+    toast('The debugger paused in an unexpected state.', 'error', 2400);
+    return;
+  }
+  state.debug.paused = false;
+  updateDebugButtons();
+  const loc = $('debug-location');
+  if (loc) loc.textContent = 'Stepping…';
+}
+
+function debugContinue() {
+  if (!state.debug.active || !state.debug.paused) return;
+  if (!state.runtime || !state.runtime.debugCommand(DEBUG_CMD_CONTINUE)) {
+    toast('The debugger paused in an unexpected state.', 'error', 2400);
+    return;
+  }
+  state.debug.paused = false;
+  updateDebugButtons();
+  const loc = $('debug-location');
+  if (loc) loc.textContent = 'Continuing…';
+}
+
+function debugStop() {
+  if (!state.debug.active) return;
+  if (state.debug.paused && state.runtime && state.runtime.debugCommand(DEBUG_CMD_STOP)) {
+    state.debug.paused = false;
+  } else if (state.runtime) {
+    state.runtime.stop();
+  }
+  hideDebugBar();
+}
+
+// ---- packages history + wheel cache ----------------------------------------
+
+function formatRelativeTime(ts) {
+  const then = Number(ts) || 0;
+  if (!then) return '';
+  const diff = Math.max(0, Date.now() - then);
+  if (diff < 60000) return 'just now';
+  if (diff < 3600000) return `${Math.floor(diff / 60000)}m ago`;
+  if (diff < 86400000) return `${Math.floor(diff / 3600000)}h ago`;
+  return `${Math.floor(diff / 86400000)}d ago`;
+}
+
+function renderPkgHistory() {
+  const box = $('pkg-history');
+  if (!box) return;
+  const history = loadPkgHistory();
+  box.innerHTML = '';
+  if (!history.length) {
+    const empty = document.createElement('div');
+    empty.className = 'pkg-empty';
+    empty.textContent = 'No packages installed yet. Installs from notebooks and this panel appear here.';
+    box.appendChild(empty);
+    return;
+  }
+  for (const item of history.slice(0, 16)) {
+    const row = document.createElement('div');
+    row.className = `pkg-history-row${item.ok ? '' : ' failed'}`;
+    const name = document.createElement('span');
+    name.className = 'pkg-history-name';
+    name.textContent = item.name + (item.version ? `==${item.version}` : '');
+    const meta = document.createElement('span');
+    meta.className = 'pkg-history-meta';
+    const source = item.source === 'modal' ? 'panel' : 'notebook';
+    meta.textContent = `${source} · ${formatRelativeTime(item.ts)}`;
+    row.append(name, meta);
+    box.appendChild(row);
+  }
+}
+
+async function refreshPkgCacheStats() {
+  const el = $('pkg-cache-stats');
+  const btn = $('btn-pkg-clear-cache');
+  if (!el) return;
+  const stats = await readWheelCacheStats(PKG_CACHE_NAME);
+  if (!stats.available) {
+    el.textContent = 'Offline wheel cache: not available in this browser session.';
+    if (btn) btn.disabled = true;
+    return;
+  }
+  const files = `${stats.count} file${stats.count === 1 ? '' : 's'}`;
+  el.textContent = `Offline wheel cache: ${files} · ${formatCacheBytes(stats.bytes)}`;
+  if (btn) btn.disabled = stats.count === 0;
+}
+
+async function clearWheelCache() {
+  const btn = $('btn-pkg-clear-cache');
+  if (btn) btn.disabled = true;
+  try {
+    if (typeof caches !== 'undefined' && caches.delete) {
+      const deleted = await caches.delete(PKG_CACHE_NAME);
+      if (navigator.serviceWorker && navigator.serviceWorker.controller) {
+        try { navigator.serviceWorker.controller.postMessage({ type: 'clear-wheel-cache' }); } catch (err) { /* ignore */ }
+      }
+      toast(deleted ? 'Offline wheel cache cleared.' : 'Wheel cache was already empty.', 'info', 2200);
+    } else {
+      toast('Cache storage is not available in this browser.', 'error', 2400);
+    }
+  } catch (err) {
+    toast(`Could not clear the wheel cache: ${(err && err.message) || err}`, 'error', 3000);
+  }
+  refreshPkgCacheStats();
+}
+
+function handlePackagesChanged(installed) {
+  const list = Array.isArray(installed) ? installed : [];
+  if (list.length) {
+    const history = recordPkgInstall(loadPkgHistory(), list, { ok: true, source: 'run' });
+    savePkgHistory(history);
+    renderPkgHistory();
+    refreshPkgCacheStats();
+  }
+  if (state.packagesOpen) loadInstalledPackages();
+}
+
+// ---- GitHub pull + diff -----------------------------------------------------
+
+function ghPullReset() {
+  state.ghPull = { result: null, items: [], selected: new Set(), activePath: null, loading: false };
+  const status = $('gh-pull-status');
+  if (status) {
+    status.textContent = '';
+    status.className = 'modal-status';
+  }
+  const list = $('gh-pull-list');
+  if (list) list.innerHTML = '';
+  const diff = $('gh-pull-diff');
+  if (diff) diff.innerHTML = '';
+  const apply = $('btn-gh-pull-apply');
+  if (apply) apply.disabled = true;
+  const compare = $('btn-gh-pull-compare');
+  if (compare) compare.disabled = false;
+}
+
+function ghPullStatus(text, cls = '') {
+  const el = $('gh-pull-status');
+  if (!el) return;
+  el.textContent = text;
+  el.className = `modal-status${cls ? ` ${cls}` : ''}`;
+}
+
+function renderGhPullList() {
+  const box = $('gh-pull-list');
+  const applyBtn = $('btn-gh-pull-apply');
+  if (!box) return;
+  box.innerHTML = '';
+  const items = state.ghPull.items;
+  if (!items.length) {
+    const empty = document.createElement('div');
+    empty.className = 'pkg-empty';
+    empty.textContent = 'No files compared yet. Choose Compare with remote.';
+    box.appendChild(empty);
+    if (applyBtn) applyBtn.disabled = true;
+    return;
+  }
+  const summary = document.createElement('div');
+  summary.className = 'gh-pull-summary';
+  const counts = { added: 0, modified: 0, removed: 0, unchanged: 0 };
+  for (const item of items) counts[item.status] += 1;
+  summary.textContent = `${counts.added} new · ${counts.modified} changed · ${counts.removed} local only · ${counts.unchanged} unchanged`;
+  box.appendChild(summary);
+
+  for (const item of items) {
+    const row = document.createElement('div');
+    row.className = `gh-pull-item status-${item.status}${state.ghPull.activePath === item.path ? ' active' : ''}`;
+    row.dataset.path = item.path;
+    const selectable = item.status === 'added' || item.status === 'modified';
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.className = 'gh-pull-check';
+    cb.checked = selectable && state.ghPull.selected.has(item.path);
+    cb.disabled = !selectable;
+    cb.title = selectable ? 'Include this file when applying' : (item.status === 'removed' ? 'Only in the workspace — not on the remote branch' : 'Already identical');
+    cb.addEventListener('click', (event) => event.stopPropagation());
+    cb.addEventListener('change', () => {
+      if (cb.checked) state.ghPull.selected.add(item.path);
+      else state.ghPull.selected.delete(item.path);
+      if (applyBtn) applyBtn.disabled = state.ghPull.selected.size === 0;
+    });
+    const pathEl = document.createElement('span');
+    pathEl.className = 'gh-pull-path';
+    pathEl.textContent = item.path;
+    pathEl.title = item.path;
+    const badge = document.createElement('span');
+    badge.className = `gh-pull-badge badge-${item.status}`;
+    badge.textContent = item.status === 'removed' ? 'local only' : item.status;
+    const stat = document.createElement('span');
+    stat.className = 'gh-pull-stat';
+    stat.textContent = item.status === 'added' ? `+${item.additions}` : item.status === 'modified' ? `+${item.additions} -${item.deletions}` : '';
+    row.append(cb, pathEl, badge, stat);
+    row.addEventListener('click', () => {
+      state.ghPull.activePath = item.path;
+      renderGhPullList();
+      renderGhPullDiff();
+    });
+    box.appendChild(row);
+  }
+  if (applyBtn) applyBtn.disabled = state.ghPull.selected.size === 0 || state.ghPull.loading;
+}
+
+function renderGhPullDiff() {
+  const box = $('gh-pull-diff');
+  if (!box) return;
+  box.innerHTML = '';
+  const items = state.ghPull.items;
+  if (!items.length) return;
+  const item = items.find((it) => it.path === state.ghPull.activePath) || items[0];
+  if (!item) return;
+  const head = document.createElement('div');
+  head.className = 'gh-pull-diff-head';
+  const title = document.createElement('span');
+  title.className = 'gh-pull-diff-path';
+  title.textContent = item.path;
+  const badge = document.createElement('span');
+  badge.className = `gh-pull-badge badge-${item.status}`;
+  badge.textContent = item.status === 'removed' ? 'only in workspace' : item.status;
+  head.append(title, badge);
+  box.appendChild(head);
+
+  if (item.status === 'unchanged') {
+    const note = document.createElement('div');
+    note.className = 'gh-pull-note';
+    note.textContent = 'Identical on both sides — nothing to apply.';
+    box.appendChild(note);
+    return;
+  }
+  if (item.status === 'removed') {
+    const note = document.createElement('div');
+    note.className = 'gh-pull-note';
+    note.textContent = 'This file exists only in your workspace and not on the remote branch. It is left untouched.';
+    box.appendChild(note);
+    return;
+  }
+  const rows = item.status === 'added'
+    ? (item.remoteContent || '').replace(/\r\n/g, '\n').split('\n').slice(0, 400).map((text) => ({ type: 'add', text }))
+    : compactDiff(item.ops, 3);
+  const pre = document.createElement('div');
+  pre.className = 'gh-diff';
+  for (const row of rows) {
+    const lineEl = document.createElement('div');
+    lineEl.className = `diff-line diff-${row.type}`;
+    const sign = row.type === 'add' ? '+' : row.type === 'del' ? '-' : row.type === 'gap' ? ' ' : ' ';
+    const gutter = document.createElement('span');
+    gutter.className = 'diff-sign';
+    gutter.textContent = sign;
+    const textEl = document.createElement('span');
+    textEl.className = 'diff-text';
+    textEl.textContent = row.text == null ? '' : String(row.text);
+    lineEl.append(gutter, textEl);
+    pre.appendChild(lineEl);
+  }
+  if (item.truncated) {
+    const flag = document.createElement('div');
+    flag.className = 'diff-line diff-gap';
+    flag.textContent = '… diff truncated for display …';
+    pre.appendChild(flag);
+  }
+  box.appendChild(pre);
+}
+
+async function ghPullCompare() {
+  if (!state.gh.client) {
+    ghPullStatus('Connect to GitHub first.', 'err');
+    return;
+  }
+  if (state.ghPull.loading) return;
+  const branchInput = $('gh-pull-branch');
+  const branch = (branchInput && branchInput.value.trim()) || (state.gh.info && state.gh.info.defaultBranch) || 'main';
+  const compareBtn = $('btn-gh-pull-compare');
+  const applyBtn = $('btn-gh-pull-apply');
+  state.ghPull.loading = true;
+  state.ghPull.selected = new Set();
+  if (compareBtn) compareBtn.disabled = true;
+  if (applyBtn) applyBtn.disabled = true;
+  ghPullStatus(`Fetching ${branch} from ${state.gh.info ? `${state.gh.info.owner}/${state.gh.info.repo}` : 'GitHub'}…`);
+  try {
+    const result = await state.gh.client.fetchRepoFiles({ branch, prefix: '' });
+    const localMap = collectSyncFiles();
+    const items = diffWorkspaceWithRemote(localMap, result.files || {});
+    const selected = new Set();
+    for (const item of items) {
+      if (item.status === 'added' || item.status === 'modified') selected.add(item.path);
+    }
+    state.ghPull = {
+      result,
+      items,
+      selected,
+      activePath: (items.find((it) => it.status !== 'unchanged') || items[0] || {}).path || null,
+      loading: false,
+    };
+    renderGhPullList();
+    renderGhPullDiff();
+    const changed = items.filter((it) => it.status !== 'unchanged').length;
+    const skipped = Array.isArray(result.skipped) ? result.skipped.length : 0;
+    ghPullStatus(`Compared ${items.length} file${items.length === 1 ? '' : 's'} against ${result.branch || branch}${result.commitSha ? ` @ ${String(result.commitSha).slice(0, 7)}` : ''} — ${changed} differ${skipped ? ` · ${skipped} skipped` : ''}.`);
+  } catch (err) {
+    state.ghPull.loading = false;
+    ghPullStatus((err && err.message) || String(err), 'err');
+    toast(`Compare failed: ${(err && err.message) || err}`, 'error', 4200);
+  } finally {
+    if (compareBtn) compareBtn.disabled = false;
+    const applyEl = $('btn-gh-pull-apply');
+    if (applyEl) applyEl.disabled = state.ghPull.selected.size === 0 || state.ghPull.loading;
+  }
+}
+
+async function ghPullApply() {
+  const items = state.ghPull.items.filter((it) => state.ghPull.selected.has(it.path) && (it.status === 'added' || it.status === 'modified'));
+  if (!items.length) {
+    toast('Select at least one added or changed file to apply.', 'info', 2200);
+    return;
+  }
+  const ok = await openDialog({
+    mode: 'confirm',
+    title: 'Apply remote changes?',
+    message: `Overwrite ${items.length} workspace file${items.length === 1 ? '' : 's'} with the version from ${state.ghPull.result && state.ghPull.result.branch ? state.ghPull.result.branch : 'the remote branch'}? Local changes in those files are replaced.`,
+    confirmText: `Apply ${items.length} file${items.length === 1 ? '' : 's'}`,
+  });
+  if (!ok) return;
+  const applyBtn = $('btn-gh-pull-apply');
+  if (applyBtn) applyBtn.disabled = true;
+  let applied = 0;
+  for (const item of items) {
+    if (item.remoteContent == null) continue;
+    const res = upsertWorkspaceFile(item.path, item.remoteContent, { asNotebook: true });
+    if (res.changed) applied += 1;
+  }
+  refreshWorkspaceViews();
+  const remaining = state.ghPull.items.filter((it) => (it.status === 'added' || it.status === 'modified') && !items.some((picked) => picked.path === it.path));
+  state.ghPull.selected = new Set();
+  ghPullStatus(`Applied ${applied} file${applied === 1 ? '' : 's'} from the remote branch.`, 'ok');
+  toast(`Pulled ${applied} file${applied === 1 ? '' : 's'} from GitHub.`, 'success', 3200);
+  if (remaining.length) renderGhPullList();
+  else ghPullReset();
+  if (remaining.length) ghPullStatus(`Applied ${applied} file${applied === 1 ? '' : 's'}. ${remaining.length} remote change${remaining.length === 1 ? '' : 's'} still not applied.`, 'ok');
+}
+
+// ---- two-way local folder sync ---------------------------------------------
+
+const FOLDER_DB = 'pyforge-fs';
+const FOLDER_STORE = 'handles';
+const FOLDER_HANDLE_KEY = 'sync-folder';
+const FOLDER_STATE_KEY = 'pyforge.folderSync.v1';
+const FOLDER_SKIP_NAMES = new Set(['node_modules', '__pycache__', '.git', '.hg', '.svn', 'venv', '.venv', 'dist', 'build']);
+const FOLDER_MAX_FILE_BYTES = 2 * 1024 * 1024;
+
+function openFolderDb() {
+  return new Promise((resolve, reject) => {
+    if (typeof indexedDB === 'undefined') {
+      reject(new Error('IndexedDB is not available.'));
+      return;
+    }
+    const req = indexedDB.open(FOLDER_DB, 1);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(FOLDER_STORE)) db.createObjectStore(FOLDER_STORE);
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error || new Error('Could not open handle store.'));
+  });
+}
+
+async function folderHandleGet() {
+  try {
+    const db = await openFolderDb();
+    return await new Promise((resolve) => {
+      const tx = db.transaction(FOLDER_STORE, 'readonly');
+      const req = tx.objectStore(FOLDER_STORE).get(FOLDER_HANDLE_KEY);
+      req.onsuccess = () => resolve(req.result || null);
+      req.onerror = () => resolve(null);
+    });
+  } catch (err) {
+    return null;
+  }
+}
+
+async function folderHandleSet(handle) {
+  try {
+    const db = await openFolderDb();
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(FOLDER_STORE, 'readwrite');
+      tx.objectStore(FOLDER_STORE).put(handle, FOLDER_HANDLE_KEY);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    return true;
+  } catch (err) {
+    return false;
+  }
+}
+
+function loadFolderState() {
+  try {
+    const raw = localStorage.getItem(FOLDER_STATE_KEY);
+    if (!raw) return { snapshot: {}, name: '' };
+    const parsed = JSON.parse(raw);
+    return {
+      snapshot: parsed && typeof parsed.snapshot === 'object' && parsed.snapshot ? parsed.snapshot : {},
+      name: parsed && parsed.name ? String(parsed.name) : '',
+    };
+  } catch (err) {
+    return { snapshot: {}, name: '' };
+  }
+}
+
+function saveFolderState(obj) {
+  try {
+    localStorage.setItem(FOLDER_STATE_KEY, JSON.stringify({ snapshot: obj.snapshot || {}, name: obj.name || '' }));
+  } catch (err) { /* storage full or unavailable */ }
+}
+
+async function ensureFolderPermission(handle, mode = 'readwrite') {
+  if (!handle) return false;
+  try {
+    if (handle.queryPermission) {
+      const q = await handle.queryPermission({ mode });
+      if (q === 'granted') return true;
+    }
+    if (handle.requestPermission) {
+      const r = await handle.requestPermission({ mode });
+      return r === 'granted';
+    }
+  } catch (err) {
+    return false;
+  }
+  return true;
+}
+
+async function walkSyncDirectoryHandle(dirHandle, prefix, out, depth = 0) {
+  if (!dirHandle || depth > 8) return out;
+  try {
+    for await (const [name, handle] of dirHandle.entries()) {
+      if (!name || name.startsWith('.') || FOLDER_SKIP_NAMES.has(name)) continue;
+      const path = prefix ? `${prefix}/${name}` : name;
+      if (handle.kind === 'directory') {
+        await walkSyncDirectoryHandle(handle, path, out, depth + 1);
+      } else if (handle.kind === 'file') {
+        try {
+          const file = await handle.getFile();
+          if (file.size > FOLDER_MAX_FILE_BYTES) continue;
+          const text = await file.text();
+          if (text.includes('\u0000')) continue;
+          out[path] = text;
+        } catch (err) { /* unreadable file, skip */ }
+      }
+    }
+  } catch (err) {
+    /* directory vanished or permission revoked mid-walk */
+  }
+  return out;
+}
+
+async function writeFolderFile(rootHandle, path, content) {
+  const parts = String(path || '').split('/').filter(Boolean);
+  if (!parts.length) return false;
+  let dir = rootHandle;
+  for (let i = 0; i < parts.length - 1; i += 1) {
+    dir = await dir.getDirectoryHandle(parts[i], { create: true });
+  }
+  const fileHandle = await dir.getFileHandle(parts[parts.length - 1], { create: true });
+  const writable = await fileHandle.createWritable();
+  try {
+    await writable.write(String(content == null ? '' : content));
+  } finally {
+    await writable.close();
+  }
+  return true;
+}
+
+async function removeFolderFile(rootHandle, path) {
+  const parts = String(path || '').split('/').filter(Boolean);
+  if (!parts.length) return false;
+  let dir = rootHandle;
+  try {
+    for (let i = 0; i < parts.length - 1; i += 1) {
+      dir = await dir.getDirectoryHandle(parts[i], { create: false });
+    }
+    await dir.removeEntry(parts[parts.length - 1]);
+    return true;
+  } catch (err) {
+    return false;
+  }
+}
+
+function updateFolderSyncLabel() {
+  const label = $('folder-sync-label');
+  const btn = $('btn-folder-sync');
+  if (!label) return;
+  const name = state.folder.name || loadFolderState().name || '';
+  if (name) {
+    label.textContent = `Synced folder: ${name}`;
+    label.classList.remove('hidden');
+    if (btn) btn.title = `Two-way sync with ${name}`;
+  } else {
+    label.textContent = '';
+    label.classList.add('hidden');
+    if (btn) btn.title = 'Two-way sync with a local folder';
+  }
+}
+
+async function folderSyncFlow() {
+  if (typeof window.showDirectoryPicker !== 'function') {
+    toast('Folder sync needs the File System Access API (Chrome, Edge or another Chromium browser).', 'info', 4200);
+    return;
+  }
+  const btn = $('btn-folder-sync');
+  if (btn) btn.disabled = true;
+  try {
+    const saved = loadFolderState();
+    let handle = state.folder.handle || await folderHandleGet();
+    if (!handle) {
+      handle = await window.showDirectoryPicker({ id: 'pyforge-sync', mode: 'readwrite' });
+      saved.snapshot = {};
+      saved.name = handle.name || '';
+    }
+    if (!(await ensureFolderPermission(handle, 'readwrite'))) {
+      toast('Folder permission was not granted, so nothing was synced.', 'error', 3200);
+      return;
+    }
+    const folderName = handle.name || saved.name || 'folder';
+    state.folder.handle = handle;
+    state.folder.name = folderName;
+    updateFolderSyncLabel();
+    const remoteFiles = await walkSyncDirectoryHandle(handle, '', {}, 0);
+    const workspaceFiles = collectSyncFiles();
+    const merged = mergeFolderSync({ workspaceFiles, remoteFiles, snapshot: saved.snapshot || {} });
+    let workspaceChanged = false;
+    for (const [p, content] of Object.entries(merged.workspaceUpdates || {})) {
+      const res = upsertWorkspaceFile(p, content, { asNotebook: true });
+      if (res.changed) workspaceChanged = true;
+    }
+    for (const p of merged.workspaceDeletes || []) {
+      const removed = removeWorkspaceFile(p);
+      if (removed) workspaceChanged = true;
+    }
+    for (const [p, content] of Object.entries(merged.folderWrites || {})) {
+      await writeFolderFile(handle, p, content);
+    }
+    for (const p of merged.folderDeletes || []) {
+      await removeFolderFile(handle, p);
+    }
+    state.folder.snapshot = merged.snapshot;
+    saveFolderState({ snapshot: merged.snapshot, name: folderName });
+    await folderHandleSet(handle);
+    updateFolderSyncLabel();
+    if (workspaceChanged) refreshWorkspaceViews();
+    else renderTree();
+    const text = formatSyncSummary(merged.summary);
+    toast(`Folder sync (${folderName}): ${text}`, merged.summary.conflicts ? 'info' : 'success', 4600);
+  } catch (err) {
+    if (err && err.name === 'AbortError') return;
+    toast(`Folder sync failed: ${(err && err.message) || err}`, 'error', 4400);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+// ---- workspace test runner --------------------------------------------------
+
+function openTestsModal() {
+  const modal = $('modal-tests');
+  if (!modal) return;
+  modal.classList.remove('hidden');
+  if (state.tests.last) renderTestsResult(state.tests.last);
+  else {
+    const status = $('tests-status');
+    if (status) {
+      status.textContent = 'Run the suite to see results.';
+      status.className = 'modal-status';
+    }
+  }
+}
+
+function renderTestsResult(res) {
+  const summaryEl = $('tests-summary');
+  const resultsEl = $('tests-results');
+  const outputEl = $('tests-output');
+  const statusEl = $('tests-status');
+  if (!res) return;
+  const s = res.summary || {};
+  const total = Number(s.total) || 0;
+  const passed = Number(s.passed) || 0;
+  const failed = Number(s.failed) || 0;
+  const errors = Number(s.errors) || 0;
+  const skipped = Number(s.skipped) || 0;
+  const timeMs = Number(s.timeMs) || 0;
+  if (statusEl) {
+    if (res.error) {
+      statusEl.textContent = `Test run failed: ${res.error}`;
+      statusEl.className = 'modal-status err';
+    } else if (s.successful) {
+      statusEl.textContent = total ? `All ${total} test${total === 1 ? '' : 's'} passed.` : 'No tests discovered — nothing failed.';
+      statusEl.className = 'modal-status ok';
+    } else {
+      statusEl.textContent = `${passed}/${total} passed · ${failed} failed · ${errors} error${errors === 1 ? '' : 's'}.`;
+      statusEl.className = 'modal-status err';
+    }
+  }
+  if (summaryEl) {
+    summaryEl.innerHTML = '';
+    const chips = [
+      ['total', total],
+      ['passed', passed],
+      ['failed', failed],
+      ['errors', errors],
+      ['skipped', skipped],
+      ['time', `${timeMs} ms`],
+    ];
+    for (const [kind, value] of chips) {
+      const chip = document.createElement('span');
+      chip.className = `tests-chip tests-chip-${kind}`;
+      chip.textContent = `${kind}: ${value}`;
+      summaryEl.appendChild(chip);
+    }
+  }
+  if (resultsEl) {
+    resultsEl.innerHTML = '';
+    const tests = Array.isArray(res.tests) ? res.tests : [];
+    if (!tests.length) {
+      const empty = document.createElement('div');
+      empty.className = 'pkg-empty';
+      empty.textContent = res.error ? 'No test results.' : 'No unittest files (test*.py or *_test.py) found in the workspace.';
+      resultsEl.appendChild(empty);
+    } else {
+      for (const t of tests) {
+        const rawStatus = String(t.status || 'pass');
+        const status = rawStatus === 'pass' ? 'passed' : rawStatus === 'fail' ? 'failed' : rawStatus === 'skip' ? 'skipped' : rawStatus;
+        const row = document.createElement('div');
+        row.className = `test-row status-${status}`;
+        const dot = document.createElement('span');
+        dot.className = 'test-dot';
+        const name = document.createElement('span');
+        name.className = 'test-name';
+        name.textContent = t.name || '(unnamed test)';
+        const badge = document.createElement('span');
+        badge.className = `test-badge badge-${status}`;
+        badge.textContent = status;
+        const dur = document.createElement('span');
+        dur.className = 'test-duration';
+        dur.textContent = Number.isFinite(t.durationMs) ? `${Math.round(t.durationMs)} ms` : '';
+        row.append(dot, name, dur, badge);
+        if (t.message) {
+          const msg = document.createElement('pre');
+          msg.className = 'test-message';
+          msg.textContent = t.message;
+          row.appendChild(msg);
+        }
+        resultsEl.appendChild(row);
+      }
+    }
+  }
+  if (outputEl) {
+    const parts = [];
+    if (res.output) parts.push(res.output);
+    if (res.note) parts.push(res.note);
+    const text = parts.join('\n\n').trim();
+    outputEl.textContent = text;
+    outputEl.classList.toggle('hidden', !text);
+  }
+}
+
+async function runWorkspaceTests() {
+  if (state.tests.running) return;
+  if (!state.runtime || state.runtime.state === 'error') {
+    toast('The Python runtime is not running.', 'error', 2600);
+    return;
+  }
+  if (!state.workspace) return;
+  state.tests.running = true;
+  const btn = $('btn-tests-run');
+  if (btn) btn.disabled = true;
+  const statusEl = $('tests-status');
+  if (statusEl) {
+    statusEl.textContent = 'Running unittest discovery…';
+    statusEl.className = 'modal-status';
+  }
+  try {
+    const files = collectFilesMap(state.workspace.root);
+    const res = await state.runtime.runTests(files);
+    state.tests.last = res;
+    renderTestsResult(res);
+  } catch (err) {
+    const res = {
+      ok: false,
+      tests: [],
+      summary: { total: 0, passed: 0, failed: 0, errors: 1, skipped: 0, files: 0, timeMs: 0, successful: false },
+      output: '',
+      note: '',
+      error: String((err && err.message) || err),
+    };
+    state.tests.last = res;
+    renderTestsResult(res);
+  } finally {
+    state.tests.running = false;
+    if (btn) btn.disabled = false;
+  }
+}
+
+// ---- BYOK assistant ---------------------------------------------------------
+
+function assistantStoredConfig() {
+  try {
+    if (localStorage.getItem(ASSISTANT_KEY)) return { config: loadAssistantConfig(localStorage), remember: true };
+  } catch (err) { /* storage unavailable */ }
+  try {
+    return { config: loadAssistantConfig(sessionStorage), remember: false };
+  } catch (err) {
+    return { config: { baseUrl: ASSISTANT_DEFAULT_BASE, model: ASSISTANT_DEFAULT_MODEL, apiKey: '' }, remember: false };
+  }
+}
+
+function openAssistantModal() {
+  const modal = $('modal-assistant');
+  if (!modal) return;
+  modal.classList.remove('hidden');
+  const stored = assistantStoredConfig();
+  const base = $('assistant-base');
+  const model = $('assistant-model');
+  const key = $('assistant-key');
+  const remember = $('assistant-remember');
+  if (base) base.value = stored.config.baseUrl || ASSISTANT_DEFAULT_BASE;
+  if (model) model.value = stored.config.model || ASSISTANT_DEFAULT_MODEL;
+  if (key) key.value = stored.config.apiKey || '';
+  if (remember) remember.checked = stored.remember;
+  const status = $('assistant-status');
+  if (status && !status.textContent) {
+    status.textContent = '';
+    status.className = 'modal-status';
+  }
+  renderAssistantThread();
+  setTimeout(() => {
+    const prompt = $('assistant-prompt');
+    if (prompt) prompt.focus();
+  }, 40);
+}
+
+function renderAssistantThread() {
+  const box = $('assistant-response');
+  if (!box) return;
+  box.innerHTML = '';
+  const history = state.assistant.history;
+  if (!history.length) {
+    const empty = document.createElement('div');
+    empty.className = 'assistant-empty';
+    empty.textContent = 'No messages yet. Paste an API key above, ask a question, and replies with code blocks can be inserted as cells.';
+    box.appendChild(empty);
+    return;
+  }
+  history.forEach((msg, msgIndex) => {
+    const wrap = document.createElement('div');
+    wrap.className = `assistant-msg assistant-${msg.role}`;
+    const role = document.createElement('div');
+    role.className = 'assistant-role';
+    role.textContent = msg.role === 'assistant' ? 'Assistant' : 'You';
+    const body = document.createElement('div');
+    body.className = 'assistant-text';
+    body.textContent = msg.content;
+    wrap.append(role, body);
+    if (msg.role === 'assistant') {
+      const blocks = extractCodeBlocks(msg.content);
+      blocks.forEach((block, blockIndex) => {
+        const codeWrap = document.createElement('div');
+        codeWrap.className = 'assistant-code';
+        const head = document.createElement('div');
+        head.className = 'assistant-code-head';
+        const lang = document.createElement('span');
+        lang.className = 'assistant-code-lang';
+        lang.textContent = normalizeCellLanguage(block.language);
+        const insert = document.createElement('button');
+        insert.type = 'button';
+        insert.className = 'btn btn-ghost btn-sm';
+        insert.dataset.insertMsg = String(msgIndex);
+        insert.dataset.insertBlock = String(blockIndex);
+        insert.textContent = 'Insert as cell';
+        head.append(lang, insert);
+        const pre = document.createElement('pre');
+        pre.className = 'assistant-code-pre';
+        pre.textContent = block.code;
+        codeWrap.append(head, pre);
+        wrap.appendChild(codeWrap);
+      });
+    }
+    box.appendChild(wrap);
+  });
+  box.scrollTop = box.scrollHeight;
+}
+
+function buildAssistantContext() {
+  const node = activeNode();
+  if (!node) return '';
+  const MAX = 12000;
+  let text = '';
+  if (node.type === 'notebook') {
+    const parts = [];
+    (node.cells || []).forEach((cell, idx) => {
+      const label = cell.cell_type === 'markdown' ? 'Markdown' : normalizeCellLanguage(cell.language);
+      parts.push(`--- Cell ${idx + 1} (${label}) ---\n${String(cell.source || '')}`);
+    });
+    text = parts.join('\n\n');
+  } else if (node.type === 'file') {
+    text = `--- File: ${node.name} ---\n${String(node.content || '')}`;
+  }
+  if (text.length > MAX) text = `${text.slice(0, MAX)}\n...[truncated]`;
+  return text;
+}
+
+function insertCodeBlockWithLanguage(block) {
+  if (!block || !block.code) return;
+  const lang = normalizeCellLanguage(block.language);
+  let node = activeNotebook();
+  if (!node) {
+    const parent = (() => {
+      const cur = activeNode();
+      if (cur && cur.type === 'folder') return cur;
+      return state.workspace.root;
+    })();
+    const name = uniqueChildName(parent, 'Assistant.ipynb');
+    node = createNotebookNode(name, []);
+    node.kernelId = node.kernelId || `kernel_${Date.now().toString(36)}`;
+    parent.children.push(node);
+    openNode(node.id);
+  }
+  const cell = createCell('code', block.code);
+  cell.language = lang;
+  let idx = node.cells.length;
+  let afterEl = null;
+  if (state.activeCellId) {
+    const active = state.cellViews.get(state.activeCellId);
+    if (active) {
+      const i = node.cells.indexOf(active.cell);
+      if (i >= 0) {
+        idx = i + 1;
+        afterEl = active.el;
+      }
+    }
+  }
+  node.cells.splice(idx, 0, cell);
+  const view = buildCellView(node, cell, afterEl);
+  refreshNotebookMeta();
+  markDirty();
+  sendCollabEdit(cell);
+  if (state.outlineOpen) renderOutline();
+  setActiveCell(cell.id);
+  view.el.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  toast(`Inserted ${cellLangOptionLabel(lang)} cell from assistant.`, 'success', 2200);
+}
+
+async function askAssistantFromModal() {
+  if (state.assistant.busy) return;
+  const baseUrl = ($('assistant-base') && $('assistant-base').value.trim()) || ASSISTANT_DEFAULT_BASE;
+  const model = ($('assistant-model') && $('assistant-model').value.trim()) || ASSISTANT_DEFAULT_MODEL;
+  const apiKey = ($('assistant-key') && $('assistant-key').value.trim()) || '';
+  const remember = !!($('assistant-remember') && $('assistant-remember').checked);
+  const promptEl = $('assistant-prompt');
+  const statusEl = $('assistant-status');
+  const askBtn = $('btn-assistant-ask');
+  if (!apiKey) {
+    if (statusEl) {
+      statusEl.textContent = 'Enter an API key first. It stays in this browser.';
+      statusEl.className = 'modal-status err';
+    }
+    if ($('assistant-key')) $('assistant-key').focus();
+    return;
+  }
+  const prompt = promptEl ? promptEl.value.trim() : '';
+  if (!prompt) {
+    if (promptEl) promptEl.focus();
+    return;
+  }
+  if (remember) {
+    saveAssistantConfig({ baseUrl, model, apiKey }, { storage: sessionStorage, remember: true });
+  } else {
+    try { localStorage.removeItem(ASSISTANT_KEY); } catch (err) { /* ignore */ }
+    saveAssistantConfig({ baseUrl, model, apiKey }, { storage: sessionStorage, remember: false });
+  }
+  const includeContext = !!($('assistant-include-context') && $('assistant-include-context').checked);
+  const context = includeContext ? buildAssistantContext() : '';
+  const messages = buildAssistantMessages({ prompt, context, history: state.assistant.history });
+  state.assistant.busy = true;
+  if (askBtn) askBtn.disabled = true;
+  if (statusEl) {
+    statusEl.textContent = `Waiting for ${model}…`;
+    statusEl.className = 'modal-status';
+  }
+  state.assistant.history.push({ role: 'user', content: prompt });
+  if (promptEl) promptEl.value = '';
+  renderAssistantThread();
+  try {
+    const result = await askAssistant({ baseUrl, apiKey, model, messages });
+    if (!result.ok) {
+      if (statusEl) {
+        statusEl.textContent = `Assistant error: ${result.error}`;
+        statusEl.className = 'modal-status err';
+      }
+      return;
+    }
+    state.assistant.history.push({ role: 'assistant', content: result.content });
+    if (statusEl) {
+      const tokens = result.usage && (result.usage.total_tokens || result.usage.totalTokens);
+      statusEl.textContent = tokens ? `Reply received · ${tokens} tokens` : 'Reply received.';
+      statusEl.className = 'modal-status ok';
+    }
+    renderAssistantThread();
+  } finally {
+    state.assistant.busy = false;
+    if (askBtn) askBtn.disabled = false;
+  }
+}
+
+function clearAssistantConversation() {
+  state.assistant.history = [];
+  renderAssistantThread();
+  const statusEl = $('assistant-status');
+  if (statusEl) {
+    statusEl.textContent = 'Conversation cleared.';
+    statusEl.className = 'modal-status';
+  }
+}
+
+// ---- update toast + what's new ----------------------------------------------
+
+function reloadForUpdate(reg) {
+  let done = false;
+  const doReload = () => {
+    if (done) return;
+    done = true;
+    window.location.reload();
+  };
+  try {
+    if (reg && reg.waiting) reg.waiting.postMessage({ type: 'SKIP_WAITING' });
+  } catch (err) { /* ignore */ }
+  if (navigator.serviceWorker) {
+    navigator.serviceWorker.addEventListener('controllerchange', doReload, { once: true });
+  }
+  setTimeout(doReload, 900);
+}
+
+function showUpdateToast(reg = state.swRegistration) {
+  if (state.updateToastShown) return null;
+  state.updateToastShown = true;
+  state.swRegistration = reg || state.swRegistration;
+  const container = $('toasts');
+  if (!container) return null;
+  const el = document.createElement('div');
+  el.className = 'toast toast-info toast-update';
+  const ic = document.createElement('span');
+  ic.className = 'toast-icon';
+  ic.innerHTML = icon('info', 16);
+  const msg = document.createElement('span');
+  msg.className = 'toast-msg';
+  msg.textContent = 'A new version of PyForge is ready.';
+  const actions = document.createElement('span');
+  actions.className = 'toast-actions';
+  const whatsnewBtn = document.createElement('button');
+  whatsnewBtn.type = 'button';
+  whatsnewBtn.className = 'toast-action';
+  whatsnewBtn.dataset.updateAction = 'whatsnew';
+  whatsnewBtn.textContent = "What's new";
+  const reloadBtn = document.createElement('button');
+  reloadBtn.type = 'button';
+  reloadBtn.className = 'toast-action primary';
+  reloadBtn.dataset.updateAction = 'reload';
+  reloadBtn.textContent = 'Reload';
+  actions.append(whatsnewBtn, reloadBtn);
+  el.append(ic, msg, actions);
+  el.addEventListener('click', (event) => {
+    const btn = event.target.closest('[data-update-action]');
+    if (!btn) return;
+    event.stopPropagation();
+    if (btn.dataset.updateAction === 'whatsnew') openWhatsNewModal();
+    else reloadForUpdate(state.swRegistration);
+  });
+  container.appendChild(el);
+  return el;
+}
+
+function watchServiceWorkerUpdates() {
+  if (!('serviceWorker' in navigator)) return;
+  navigator.serviceWorker.getRegistration().then((reg) => {
+    if (!reg) return;
+    state.swRegistration = reg;
+    if (reg.waiting && navigator.serviceWorker.controller) showUpdateToast(reg);
+    reg.addEventListener('updatefound', () => {
+      const installing = reg.installing;
+      if (!installing) return;
+      installing.addEventListener('statechange', () => {
+        if (installing.state === 'installed' && navigator.serviceWorker.controller) showUpdateToast(reg);
+      });
+    });
+    reg.update().catch(() => {});
+  }).catch(() => {});
+}
+
+function openWhatsNewModal() {
+  const modal = $('modal-whatsnew');
+  const body = $('whatsnew-body');
+  if (!modal || !body) return;
+  body.innerHTML = '';
+  for (const entry of CHANGELOG) {
+    const section = document.createElement('section');
+    section.className = 'whatsnew-entry';
+    const head = document.createElement('div');
+    head.className = 'whatsnew-entry-head';
+    const title = document.createElement('h3');
+    title.textContent = `${entry.title}`;
+    const ver = document.createElement('span');
+    ver.className = 'whatsnew-version';
+    ver.textContent = `v${entry.version} · ${entry.date}`;
+    head.append(title, ver);
+    const list = document.createElement('ul');
+    list.className = 'whatsnew-list';
+    for (const line of entry.highlights || []) {
+      const li = document.createElement('li');
+      li.textContent = line;
+      list.appendChild(li);
+    }
+    section.append(head, list);
+    body.appendChild(section);
+  }
+  modal.classList.remove('hidden');
+  markVersionSeen(CONFIG.appVersion);
 }
 
 // ---- runtime wiring ---------------------------------------------------------
@@ -4145,6 +6434,7 @@ function handleRuntimeReady(info) {
     toast(`Python ${info.pythonVersion} is ready.`, 'success', 2400);
   }
   if (state.packagesOpen) loadInstalledPackages();
+  updateKernelChip();
 }
 
 function handleRuntimeFatal(message) {
@@ -4165,11 +6455,10 @@ function createRuntime() {
         view.el.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
       }
     },
-    onStream: ({ cellId, text }) => handleStream(cellId, text),
+    onStream: ({ cellId, text, name }) => handleStream(cellId, text, name),
     onStdinRequest: ({ cellId }) => handleStdinRequest(cellId),
-    onPackagesChanged: () => {
-      if (state.packagesOpen) loadInstalledPackages();
-    },
+    onDebugPause: (payload) => handleDebugPause(payload),
+    onPackagesChanged: ({ installed }) => handlePackagesChanged(installed),
   });
 }
 
@@ -4281,6 +6570,8 @@ function openPackagesModal() {
   $('pkg-install-result').classList.add('hidden');
   if (state.lastPackages) renderInstalledPackages(state.lastPackages);
   if (state.runtime && state.runtime.state === 'idle') state.runtime.start();
+  renderPkgHistory();
+  refreshPkgCacheStats();
   loadInstalledPackages();
   setTimeout(() => $('pkg-input').focus(), 50);
 }
@@ -4324,6 +6615,12 @@ async function installFromModal() {
     showPkgResult(`Installed ${result.installed.join(', ')}. Import it in any cell.`, 'ok');
     input.value = '';
     toast('Package installed.', 'success', 2200);
+    if (Array.isArray(result.installed) && result.installed.length) {
+      const history = recordPkgInstall(loadPkgHistory(), result.installed, { ok: true, source: 'modal' });
+      savePkgHistory(history);
+      renderPkgHistory();
+      refreshPkgCacheStats();
+    }
     loadInstalledPackages();
   } else if (result.blocked && result.blocked.length) {
     showPkgResult(result.blocked.map((b) => b.message).join('\n\n'), 'err');
@@ -4654,6 +6951,87 @@ function bindEvents() {
     }
   });
   $('btn-pkg-refresh').addEventListener('click', loadInstalledPackages);
+  $('btn-pkg-clear-cache').addEventListener('click', clearWheelCache);
+
+  // Notebook tools: outline, find/replace, debugger, tests, assistant, kernels.
+  $('btn-outline').addEventListener('click', () => toggleOutline());
+  $('btn-outline-close').addEventListener('click', () => toggleOutline(false));
+  $('outline-list').addEventListener('click', (event) => {
+    const item = event.target.closest('.outline-item');
+    if (item && item.dataset.cellId) jumpToOutlineItem(item.dataset.cellId);
+  });
+  $('btn-find').addEventListener('click', openFindBar);
+  $('btn-find-close').addEventListener('click', closeFindBar);
+  $('btn-find-next').addEventListener('click', findNext);
+  $('btn-find-prev').addEventListener('click', findPrev);
+  $('btn-replace-one').addEventListener('click', replaceCurrentMatch);
+  $('btn-replace-all').addEventListener('click', replaceAllMatches);
+  $('find-input').addEventListener('input', () => refreshFind({ reveal: true, keepIndex: false }));
+  $('find-input').addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      if (event.shiftKey) findPrev();
+      else findNext();
+    } else if (event.key === 'Escape') {
+      event.preventDefault();
+      closeFindBar();
+    }
+  });
+  $('replace-input').addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      replaceCurrentMatch();
+    } else if (event.key === 'Escape') {
+      event.preventDefault();
+      closeFindBar();
+    }
+  });
+  $('find-case').addEventListener('change', () => refreshFind({ reveal: true, keepIndex: false }));
+  $('find-regex').addEventListener('change', () => refreshFind({ reveal: true, keepIndex: false }));
+
+  $('btn-multi-run').addEventListener('click', runSelectedCells);
+  $('btn-multi-duplicate').addEventListener('click', duplicateSelectedCells);
+  $('btn-multi-delete').addEventListener('click', deleteSelectedCells);
+  $('btn-multi-clear').addEventListener('click', clearCellSelection);
+
+  $('btn-debug-run').addEventListener('click', () => startDebugCell());
+  $('btn-debug-step').addEventListener('click', debugStep);
+  $('btn-debug-continue').addEventListener('click', debugContinue);
+  $('btn-debug-stop').addEventListener('click', debugStop);
+  $('btn-kernel-restart').addEventListener('click', restartNotebookKernel);
+
+  $('presence-list').addEventListener('click', (event) => {
+    const chip = event.target.closest('.presence-chip');
+    if (!chip) return;
+    if (chip.classList.contains('self')) renameCollabSelf();
+  });
+
+  // Test runner + assistant.
+  $('btn-tests').addEventListener('click', openTestsModal);
+  $('btn-tests-run').addEventListener('click', runWorkspaceTests);
+  $('btn-assistant').addEventListener('click', openAssistantModal);
+  $('btn-assistant-ask').addEventListener('click', askAssistantFromModal);
+  $('btn-assistant-clear').addEventListener('click', clearAssistantConversation);
+  $('assistant-prompt').addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
+      event.preventDefault();
+      askAssistantFromModal();
+    }
+  });
+  $('assistant-response').addEventListener('click', (event) => {
+    const btn = event.target.closest('[data-insert-msg]');
+    if (!btn) return;
+    const msg = state.assistant.history[Number(btn.dataset.insertMsg)];
+    if (!msg || msg.role !== 'assistant') return;
+    const blocks = extractCodeBlocks(msg.content);
+    const block = blocks[Number(btn.dataset.insertBlock)];
+    if (block) insertCodeBlockWithLanguage(block);
+  });
+
+  // Local folder sync + GitHub pull.
+  $('btn-folder-sync').addEventListener('click', folderSyncFlow);
+  $('btn-gh-pull-compare').addEventListener('click', ghPullCompare);
+  $('btn-gh-pull-apply').addEventListener('click', ghPullApply);
 
   document.addEventListener('keydown', (event) => {
     const key = String(event.key || '').toLowerCase();
@@ -4697,6 +7075,11 @@ function bindEvents() {
         closeDialog(null);
         return;
       }
+      if (state.find.open) {
+        event.preventDefault();
+        closeFindBar();
+        return;
+      }
       if (closeTopModal()) {
         event.preventDefault();
         return;
@@ -4704,15 +7087,33 @@ function bindEvents() {
       if ($('app').classList.contains('mobile-sidebar-open')) closeMobileSidebar();
       return;
     }
+    if (state.find.open && event.target && event.target.closest && event.target.closest('#find-bar')) {
+      // Let the find bar's own Enter/Escape handlers work.
+    } else if (state.find.open && event.key === 'F3') {
+      event.preventDefault();
+      if (event.shiftKey) findPrev();
+      else findNext();
+      return;
+    }
     // Everything below is a workspace shortcut: leave dialogs and inputs alone
     // while a modal is open.
     if (isModalOpen()) return;
+    if (mod && !event.altKey && !event.shiftKey && key === 'f') {
+      if (!activeNotebook()) return;
+      event.preventDefault();
+      event.stopPropagation();
+      openFindBar();
+      return;
+    }
     if (mod && event.shiftKey && !event.altKey) {
       if (key === 'f') { event.preventDefault(); event.stopPropagation(); openSearchModal(); return; }
       if (key === 'e') { event.preventDefault(); event.stopPropagation(); openInspectorModal(); return; }
       if (key === 'l') { event.preventDefault(); event.stopPropagation(); openLiveModal(); return; }
       if (key === 'g') { event.preventDefault(); event.stopPropagation(); openGithubModal(); return; }
       if (key === 'h') { event.preventDefault(); event.stopPropagation(); openShortcutsModal(); return; }
+      if (key === 'd') { event.preventDefault(); event.stopPropagation(); startDebugCell(); return; }
+      if (key === 't') { event.preventDefault(); event.stopPropagation(); openTestsModal(); return; }
+      if (key === 'a') { event.preventDefault(); event.stopPropagation(); openAssistantModal(); return; }
       if (event.key === 'Enter') {
         event.preventDefault();
         event.stopPropagation();
@@ -4782,6 +7183,14 @@ async function boot() {
   renderQuickPackages();
   bindEvents();
   setupSyncChannel();
+  setupCollab();
+  const folderSaved = loadFolderState();
+  state.folder.name = folderSaved.name;
+  state.folder.snapshot = folderSaved.snapshot || {};
+  updateFolderSyncLabel();
+  folderHandleGet().then((handle) => {
+    if (handle) state.folder.handle = handle;
+  }).catch(() => {});
 
   const saved = await loadWorkspace();
   state.workspace = saved || seedWorkspace();
@@ -4802,10 +7211,60 @@ async function boot() {
 
   hydrateWorkspace();
   createRuntime();
+  setWidgetDispatcher((payload) => (state.runtime ? state.runtime.widgetEvent(payload) : Promise.resolve(null)));
   state.booted = true;
   if (!saved) markDirty();
   state.runtime.start();
   if (state.dirty) setTimeout(() => flushSave(), 80);
+  watchServiceWorkerUpdates();
+  const seenVersion = loadSeenVersion();
+  if (!seenVersion) {
+    markVersionSeen(CONFIG.appVersion);
+  } else if (shouldShowWhatsNew(seenVersion, CONFIG.appVersion)) {
+    setTimeout(() => {
+      if (!isModalOpen()) openWhatsNewModal();
+    }, 1000);
+  }
+  window.PyForge = {
+    version: CONFIG.appVersion,
+    state,
+    actions: {
+      openFindBar,
+      closeFindBar,
+      refreshFind,
+      findNext,
+      findPrev,
+      replaceCurrentMatch,
+      replaceAllMatches,
+      toggleOutline,
+      renderOutline,
+      renderPresence,
+      startDebugCell,
+      debugStep,
+      debugContinue,
+      debugStop,
+      restartNotebookKernel,
+      openTestsModal,
+      runWorkspaceTests,
+      openAssistantModal,
+      insertCodeBlockWithLanguage,
+      ghPullCompare,
+      ghPullApply,
+      folderSyncFlow,
+      openWhatsNewModal,
+      showUpdateToast,
+      applyCellSource,
+      upsertWorkspaceFile,
+      collectSyncFiles,
+      refreshWorkspaceViews,
+      runCell,
+      runAll,
+      openNode,
+      createNewNotebook,
+      handlePackagesChanged,
+      refreshPkgCacheStats,
+    },
+  };
 }
 
 boot().catch((err) => {

@@ -1,0 +1,16 @@
+{
+  "name": "pyforge",
+  "version": "1.2.0",
+  "private": true,
+  "type": "module",
+  "description": "PyForge — a static browser Python notebook and compiler powered by Pyodide.",
+  "scripts": {
+    "serve": "node serve.mjs",
+    "test": "node --test tests/*.test.mjs",
+    "test:e2e": "playwright test",
+    "test:all": "npm test && npm run test:e2e"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.49.1"
+  }
+}

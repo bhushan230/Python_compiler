@@ -14,6 +14,13 @@ export function uid(prefix = 'n') {
   return `${prefix}_${Date.now().toString(36)}${random}`;
 }
 
+export function normalizeLanguage(language) {
+  const lang = String(language == null ? '' : language).trim().toLowerCase();
+  if (lang === 'javascript' || lang === 'js') return 'javascript';
+  if (lang === 'sql' || lang === 'sqlite') return 'sql';
+  return 'python';
+}
+
 export function createCell(cellType = 'code', source = '') {
   const cell = {
     id: uid('cell'),
@@ -24,6 +31,8 @@ export function createCell(cellType = 'code', source = '') {
   if (cell.cell_type === 'code') {
     cell.outputs = [];
     cell.execution_count = null;
+    cell.language = 'python';
+    cell.breakpoints = [];
   }
   return cell;
 }
@@ -42,6 +51,7 @@ export function createNotebookNode(name, cells = null) {
     id: uid('nb'),
     type: 'notebook',
     name,
+    kernelId: uid('kernel'),
     cells: list,
     metadata: {
       kernelspec: { display_name: 'Python 3 (Pyodide)', language: 'python', name: 'python3' },
@@ -256,15 +266,20 @@ export function fileKind(name) {
 function normalizeCell(raw) {
   const type = raw && (raw.cell_type === 'markdown' || raw.cell_type === 'raw' ? 'markdown' : 'code');
   const source = Array.isArray(raw && raw.source) ? raw.source.join('') : String((raw && raw.source) || '');
+  const metadata = raw && typeof raw.metadata === 'object' && raw.metadata ? raw.metadata : {};
   const cell = {
     id: raw && raw.id ? String(raw.id) : uid('cell'),
     cell_type: type,
     source,
-    metadata: raw && typeof raw.metadata === 'object' && raw.metadata ? raw.metadata : {},
+    metadata,
   };
   if (type === 'code') {
     cell.outputs = Array.isArray(raw && raw.outputs) ? raw.outputs : [];
     cell.execution_count = raw && Number.isFinite(raw.execution_count) ? raw.execution_count : null;
+    const metaLang = metadata && metadata.pyforge && typeof metadata.pyforge === 'object' ? metadata.pyforge.language : '';
+    cell.language = normalizeLanguage((raw && raw.language) || metaLang || 'python');
+    const bp = raw && Array.isArray(raw.breakpoints) ? raw.breakpoints : [];
+    cell.breakpoints = Array.from(new Set(bp.map((n) => Number(n)).filter((n) => Number.isInteger(n) && n > 0))).sort((a, b) => a - b);
   }
   return cell;
 }
@@ -275,6 +290,7 @@ export function normalizeNotebookNode(raw, fallbackName = 'Untitled.ipynb') {
     id: raw && raw.id ? String(raw.id) : uid('nb'),
     type: 'notebook',
     name: (raw && raw.name) || fallbackName,
+    kernelId: raw && raw.kernelId ? String(raw.kernelId) : uid('kernel'),
     cells: cells.length ? cells : [createCell('code', '')],
     metadata: raw && typeof raw.metadata === 'object' && raw.metadata ? raw.metadata : {
       kernelspec: { display_name: 'Python 3 (Pyodide)', language: 'python', name: 'python3' },

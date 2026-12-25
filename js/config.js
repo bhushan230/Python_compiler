@@ -2,7 +2,7 @@
 
 export const CONFIG = {
   appName: 'PyForge',
-  appVersion: '1.1.0',
+  appVersion: '1.2.0',
   pyodideVersion: '0.29.5',
   pyodideBaseUrl: 'https://cdn.jsdelivr.net/pyodide/v0.29.5/full/',
   monacoBaseUrl: 'https://cdn.jsdelivr.net/npm/monaco-editor@0.52.2/min',

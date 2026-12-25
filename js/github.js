@@ -34,6 +34,15 @@ export function encodeBase64Utf8(text) {
   return btoa(binary);
 }
 
+export function decodeBase64Utf8(base64) {
+  const cleaned = String(base64 == null ? '' : base64).replace(/\s+/g, '');
+  if (!cleaned) return '';
+  const binary = atob(cleaned);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+  return new TextDecoder().decode(bytes);
+}
+
 // Accepts "owner/repo", GitHub URLs, git URLs and "/tree/<branch>" suffixes.
 export function parseRepoSpec(input) {
   let raw = String(input == null ? '' : input).trim();
@@ -273,6 +282,82 @@ export class GitHubClient {
     if (this.repoInfo && this.repoInfo.default_branch) return this.repoInfo.default_branch;
     const info = await this.connect();
     return info.defaultBranch;
+  }
+
+  async listCommits(branch = null, perPage = 12) {
+    const ref = branch || await this.getDefaultBranch();
+    const limit = Math.max(1, Math.min(50, Number(perPage) || 12));
+    const data = await this.request('GET', this.repoUrl(`/commits?sha=${encodeURIComponent(ref)}&per_page=${limit}`));
+    return Array.isArray(data) ? data.map((item) => ({
+      sha: item.sha,
+      message: item.commit && item.commit.message ? String(item.commit.message).split('\n')[0] : '',
+      date: item.commit && item.commit.author ? item.commit.author.date : '',
+      author: item.commit && item.commit.author ? item.commit.author.name : '',
+    })) : [];
+  }
+
+  async getTree(treeSha, recursive = true) {
+    return this.request('GET', this.repoUrl(`/git/trees/${encodeURIComponent(treeSha)}${recursive ? '?recursive=1' : ''}`));
+  }
+
+  async getBlob(blobSha) {
+    const data = await this.request('GET', this.repoUrl(`/git/blobs/${encodeURIComponent(blobSha)}`));
+    if (!data) return '';
+    if (data.encoding === 'base64' || !data.encoding) return decodeBase64Utf8(data.content || '');
+    return String(data.content || '');
+  }
+
+  // Read the text files at a branch tip (optionally under a repo prefix) so
+  // the pull panel can diff them against the workspace before anything changes.
+  async fetchRepoFiles({ branch = null, prefix = '' } = {}) {
+    const targetBranch = String(branch || '').trim() || await this.getDefaultBranch();
+    const commitSha = await this.getRefOrNull(targetBranch);
+    if (!commitSha) {
+      return { branch: targetBranch, commitSha: null, treeSha: null, files: {}, skipped: [] };
+    }
+    const commit = await this.getCommit(commitSha);
+    const treeSha = commit && commit.tree ? commit.tree.sha : null;
+    if (!treeSha) return { branch: targetBranch, commitSha, treeSha: null, files: {}, skipped: [] };
+    const tree = await this.getTree(treeSha, true);
+    const entries = (tree && tree.tree) || [];
+    const basePrefix = normalizeRepoPrefix(prefix);
+    const skipped = [];
+    const selected = [];
+    for (const entry of entries) {
+      if (!entry || entry.type !== 'blob' || !entry.path) continue;
+      if (basePrefix && !(entry.path === basePrefix || entry.path.startsWith(`${basePrefix}/`))) continue;
+      const rel = basePrefix ? entry.path.slice(basePrefix.length).replace(/^\/+/, '') : entry.path;
+      if (!rel) continue;
+      if (rel.split('/').some((seg) => isSkippedName(seg))) {
+        skipped.push({ path: rel, reason: 'hidden/system file' });
+        continue;
+      }
+      if (Number(entry.size) > GITHUB_MAX_FILE_BYTES) {
+        skipped.push({ path: rel, reason: 'file too large' });
+        continue;
+      }
+      selected.push({ entry, rel });
+    }
+    const files = {};
+    let totalBytes = 0;
+    for (const { entry, rel } of selected.slice(0, 300)) {
+      if (totalBytes > GITHUB_MAX_TOTAL_BYTES) {
+        skipped.push({ path: rel, reason: 'total size cap reached' });
+        continue;
+      }
+      if (rel.toLowerCase().endsWith('.ipynb')) {
+        skipped.push({ path: rel, reason: 'notebook file skipped' });
+        continue;
+      }
+      const content = await this.getBlob(entry.sha);
+      if (utf8Length(content) > GITHUB_MAX_FILE_BYTES) {
+        skipped.push({ path: rel, reason: 'file too large' });
+        continue;
+      }
+      files[rel] = content;
+      totalBytes += utf8Length(content);
+    }
+    return { branch: targetBranch, commitSha, treeSha, files, skipped };
   }
 
   async createBlob(content) {

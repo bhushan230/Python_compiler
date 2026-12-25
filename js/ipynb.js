@@ -86,6 +86,9 @@ function normalizeCell(raw) {
     cell.outputs = Array.isArray(raw.outputs) ? raw.outputs.map(normalizeOutput).filter(Boolean) : [];
     cell.execution_count = Number.isFinite(raw.execution_count) ? raw.execution_count
       : (Number.isFinite(raw.prompt_number) ? raw.prompt_number : null);
+    const metaLang = cell.metadata && cell.metadata.pyforge ? cell.metadata.pyforge.language : '';
+    const lang = String(raw.language || metaLang || 'python').toLowerCase();
+    cell.language = lang === 'javascript' || lang === 'js' ? 'javascript' : (lang === 'sql' ? 'sql' : 'python');
   }
   return cell;
 }
@@ -114,6 +117,9 @@ export function parseIpynb(text, filename = 'Untitled.ipynb') {
   const node = createNotebookNode(filename, cells);
   if (raw.metadata && typeof raw.metadata === 'object') {
     node.metadata = { ...raw.metadata };
+    if (raw.metadata.pyforge && typeof raw.metadata.pyforge === 'object' && raw.metadata.pyforge.kernel_id) {
+      node.kernelId = String(raw.metadata.pyforge.kernel_id);
+    }
   }
   return { ok: true, notebook: node, nbformat: raw.nbformat || null };
 }
@@ -153,14 +159,22 @@ function exportOutput(output) {
 export function notebookToIpynb(node, info = {}) {
   const cells = (node.cells || []).map((cell) => {
     const type = cell.cell_type === 'markdown' ? 'markdown' : 'code';
+    const baseMeta = cell.metadata && typeof cell.metadata === 'object' ? { ...cell.metadata } : {};
     const out = {
       cell_type: type,
-      metadata: cell.metadata && typeof cell.metadata === 'object' ? cell.metadata : {},
+      metadata: baseMeta,
       source: splitSource(cell.source),
     };
     if (type === 'code') {
       out.execution_count = Number.isFinite(cell.execution_count) ? cell.execution_count : null;
       out.outputs = (cell.outputs || []).map(exportOutput).filter(Boolean);
+      const language = String(cell.language || 'python').toLowerCase();
+      if (language === 'javascript' || language === 'sql') {
+        out.metadata = {
+          ...baseMeta,
+          pyforge: { ...(baseMeta.pyforge && typeof baseMeta.pyforge === 'object' ? baseMeta.pyforge : {}), language },
+        };
+      }
     }
     return out;
   });
@@ -180,8 +194,10 @@ export function notebookToIpynb(node, info = {}) {
       file_extension: '.py',
     },
     pyforge: {
+      ...(existing.pyforge && typeof existing.pyforge === 'object' ? existing.pyforge : {}),
       version: CONFIG.appVersion,
       exported_at: new Date().toISOString(),
+      ...(node.kernelId ? { kernel_id: String(node.kernelId) } : {}),
     },
   };
 

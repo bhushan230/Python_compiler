@@ -52,6 +52,12 @@
             <button type="button" role="menuitem" class="menu-item" data-more-action="snippets"><span class="menu-icon" data-icon="snippet"></span><span>Snippets</span></button>
             <button type="button" role="menuitem" class="menu-item" data-more-action="inspector"><span class="menu-icon" data-icon="variable"></span><span>Variable inspector</span><kbd>Ctrl+Shift+E</kbd></button>
             <button type="button" role="menuitem" class="menu-item" data-more-action="repl"><span class="menu-icon" data-icon="terminal"></span><span>Python REPL</span></button>
+            <button type="button" role="menuitem" class="menu-item" data-more-action="find"><span class="menu-icon" data-icon="search"></span><span>Find &amp; replace in notebook</span><kbd>Ctrl+F</kbd></button>
+            <button type="button" role="menuitem" class="menu-item" data-more-action="outline"><span class="menu-icon" data-icon="notebook"></span><span>Notebook outline</span></button>
+            <button type="button" role="menuitem" class="menu-item" data-more-action="tests"><span class="menu-icon" data-icon="check"></span><span>Test runner</span><kbd>Ctrl+Shift+T</kbd></button>
+            <button type="button" role="menuitem" class="menu-item" data-more-action="assistant"><span class="menu-icon" data-icon="sparkles"></span><span>AI assistant (BYOK)</span><kbd>Ctrl+Shift+A</kbd></button>
+            <button type="button" role="menuitem" class="menu-item" data-more-action="folder-sync"><span class="menu-icon" data-icon="refresh"></span><span>Sync local folder</span></button>
+            <button type="button" role="menuitem" class="menu-item" data-more-action="whatsnew"><span class="menu-icon" data-icon="info"></span><span>What's new</span></button>
             <div class="menu-sep" role="separator"></div>
             <button type="button" role="menuitem" class="menu-item" data-more-action="backup"><span class="menu-icon" data-icon="archive"></span><span>Backup workspace (.zip)</span></button>
             <button type="button" role="menuitem" class="menu-item" data-more-action="restore"><span class="menu-icon" data-icon="upload"></span><span>Restore from backup…</span></button>
@@ -83,8 +89,10 @@
         <div id="file-tree" class="file-tree" role="tree" aria-label="Workspace files"></div>
         <div class="sidebar-foot">
           <span class="sidebar-foot-icon" data-icon="save"></span>
-          <span>Autosaved in this browser</span>
+          <span id="autosave-label">Autosaved in this browser</span>
+          <button id="btn-folder-sync" class="icon-btn sm sidebar-foot-btn" type="button" data-icon="refresh" title="Two-way sync with a local folder" aria-label="Sync with local folder"></button>
         </div>
+        <div id="folder-sync-label" class="folder-sync-label hidden"></div>
       </aside>
       <div id="sidebar-backdrop" class="sidebar-backdrop" aria-hidden="true"></div>
 
@@ -116,12 +124,75 @@
               </button>
               <button id="btn-export-py" class="btn btn-ghost" type="button" title="Export the code cells as a .py script">Export .py</button>
             </div>
+            <div class="nt-group nt-tools">
+              <button id="btn-outline" class="btn btn-ghost btn-sm" type="button" title="Show notebook outline" aria-pressed="false">
+                <span class="btn-icon" data-icon="notebook"></span><span>Outline</span>
+              </button>
+              <button id="btn-find" class="btn btn-ghost btn-sm" type="button" title="Find &amp; replace in this notebook (Ctrl+F)">
+                <span class="btn-icon" data-icon="search"></span><span>Find</span>
+              </button>
+              <button id="btn-debug-run" class="btn btn-ghost btn-sm" type="button" title="Debug the active code cell (Ctrl+Shift+D)">
+                <span class="btn-icon" data-icon="play"></span><span>Debug</span>
+              </button>
+              <button id="btn-tests" class="btn btn-ghost btn-sm" type="button" title="Run unittest tests in the workspace (Ctrl+Shift+T)">
+                <span class="btn-icon" data-icon="check"></span><span>Tests</span>
+              </button>
+              <button id="btn-assistant" class="btn btn-ghost btn-sm" type="button" title="BYOK AI assistant (Ctrl+Shift+A)">
+                <span class="btn-icon" data-icon="sparkles"></span><span>Assistant</span>
+              </button>
+            </div>
             <div class="nt-group">
+              <span id="kernel-chip" class="kernel-chip" title="Active notebook kernel">kernel</span>
+              <button id="btn-kernel-restart" class="btn btn-ghost btn-sm" type="button" title="Restart this notebook's kernel and clear its variables">
+                <span class="btn-icon" data-icon="restart"></span><span>Restart kernel</span>
+              </button>
               <span id="nb-meta" class="nb-meta"></span>
             </div>
           </div>
+          <div id="presence-bar" class="presence-bar hidden" aria-label="Collaborators">
+            <span class="presence-title">Live</span>
+            <div id="presence-list" class="presence-list"></div>
+          </div>
+          <div id="find-bar" class="find-bar hidden" role="search" aria-label="Find and replace in notebook">
+            <input id="find-input" class="find-input" type="text" placeholder="Find in notebook…" autocomplete="off" spellcheck="false" aria-label="Find">
+            <input id="replace-input" class="find-input" type="text" placeholder="Replace with…" autocomplete="off" spellcheck="false" aria-label="Replace with">
+            <label class="find-opt" title="Case sensitive"><input id="find-case" type="checkbox"><span>Aa</span></label>
+            <label class="find-opt" title="Regular expression"><input id="find-regex" type="checkbox"><span>.*</span></label>
+            <button id="btn-find-prev" class="btn btn-ghost btn-sm" type="button" title="Previous match (Shift+Enter)">↑</button>
+            <button id="btn-find-next" class="btn btn-ghost btn-sm" type="button" title="Next match (Enter)">↓</button>
+            <button id="btn-replace-one" class="btn btn-ghost btn-sm" type="button" title="Replace current match">Replace</button>
+            <button id="btn-replace-all" class="btn btn-ghost btn-sm" type="button" title="Replace all matches">Replace all</button>
+            <span id="find-count" class="find-count" role="status"></span>
+            <button id="btn-find-close" class="icon-btn sm" type="button" data-icon="x" title="Close find bar" aria-label="Close find bar"></button>
+          </div>
+          <div id="debug-bar" class="debug-bar hidden" role="status" aria-label="Debugger">
+            <div class="debug-main">
+              <span id="debug-location" class="debug-location"></span>
+              <code id="debug-line" class="debug-line"></code>
+              <span class="spacer"></span>
+              <button id="btn-debug-step" class="btn btn-primary btn-sm" type="button">Step</button>
+              <button id="btn-debug-continue" class="btn btn-sm" type="button">Continue</button>
+              <button id="btn-debug-stop" class="btn btn-danger btn-sm" type="button">Stop</button>
+            </div>
+            <div id="debug-locals" class="debug-locals"></div>
+          </div>
+          <div id="multi-actions" class="multi-actions hidden" role="region" aria-label="Selected cells">
+            <span id="multi-count" class="multi-count">0 selected</span>
+            <button id="btn-multi-run" class="btn btn-ghost btn-sm" type="button">Run selected</button>
+            <button id="btn-multi-duplicate" class="btn btn-ghost btn-sm" type="button">Duplicate</button>
+            <button id="btn-multi-delete" class="btn btn-ghost btn-sm" type="button">Delete</button>
+            <button id="btn-multi-clear" class="btn btn-ghost btn-sm" type="button">Clear selection</button>
+          </div>
           <div id="cells" class="cells" aria-label="Notebook cells"></div>
         </section>
+
+        <aside id="outline-panel" class="outline-panel hidden" aria-label="Notebook outline">
+          <div class="outline-head">
+            <span class="outline-title">Outline</span>
+            <button id="btn-outline-close" class="icon-btn sm" type="button" data-icon="x" title="Close outline" aria-label="Close outline"></button>
+          </div>
+          <div id="outline-list" class="outline-list"></div>
+        </aside>
 
         <section id="file-view" class="file-view hidden" aria-label="File editor">
           <div class="file-toolbar">
@@ -223,6 +294,15 @@
           </button>
         </div>
         <div id="pkg-installed" class="pkg-installed">Loading package list…</div>
+
+        <div class="pkg-cache-block">
+          <div class="pkg-cache-row">
+            <div id="pkg-cache-stats" class="pkg-cache-stats" role="status">Offline wheel cache: checking…</div>
+            <button id="btn-pkg-clear-cache" class="btn btn-ghost btn-sm" type="button">Clear wheel cache</button>
+          </div>
+          <h3 class="pkg-h">Recent installs</h3>
+          <div id="pkg-history" class="pkg-history"></div>
+        </div>
 
         <h3 class="pkg-h">Can't run in a browser</h3>
         <div id="pkg-blocked" class="pkg-blocked"></div>
@@ -329,6 +409,24 @@
             <button id="btn-gh-push" class="btn btn-primary" type="button"><span class="btn-icon" data-icon="saveCloud"></span><span>Push…</span></button>
           </div>
           <div id="gh-push-status" class="modal-status" role="status"></div>
+
+          <div class="gh-pull-block">
+            <h3 class="gh-section-title">Pull from GitHub</h3>
+            <p class="gh-pull-hint">Fetch text files from the repository branch and compare them with your workspace before applying anything.</p>
+            <div class="form-grid">
+              <label class="field">
+                <span>Branch to pull</span>
+                <input id="gh-pull-branch" class="text-input" value="main" autocomplete="off" spellcheck="false">
+              </label>
+            </div>
+            <div class="form-actions">
+              <button id="btn-gh-pull-compare" class="btn" type="button"><span class="btn-icon" data-icon="refresh"></span><span>Compare with remote</span></button>
+              <button id="btn-gh-pull-apply" class="btn btn-primary" type="button" disabled>Apply selected changes</button>
+            </div>
+            <div id="gh-pull-status" class="modal-status" role="status"></div>
+            <div id="gh-pull-list" class="gh-pull-list"></div>
+            <div id="gh-pull-diff" class="gh-pull-diff"></div>
+          </div>
         </div>
       </div>
 
@@ -429,6 +527,10 @@
           <div class="shortcut-row"><span>Variable inspector</span><kbd>Ctrl+Shift+E</kbd></div>
           <div class="shortcut-row"><span>Live preview</span><kbd>Ctrl+Shift+L</kbd></div>
           <div class="shortcut-row"><span>Push to GitHub</span><kbd>Ctrl+Shift+G</kbd></div>
+          <div class="shortcut-row"><span>Find &amp; replace in notebook</span><kbd>Ctrl+F</kbd></div>
+          <div class="shortcut-row"><span>Debug active cell</span><kbd>Ctrl+Shift+D</kbd></div>
+          <div class="shortcut-row"><span>Run workspace tests</span><kbd>Ctrl+Shift+T</kbd></div>
+          <div class="shortcut-row"><span>AI assistant</span><kbd>Ctrl+Shift+A</kbd></div>
           <div class="shortcut-row"><span>Keyboard shortcuts</span><kbd>Ctrl+Shift+H</kbd></div>
           <div class="shortcut-row"><span>Close dialog / palette</span><kbd>Esc</kbd></div>
         </div>
@@ -448,6 +550,82 @@
           <div class="shortcut-row"><span>HTML form</span><kbd>!form</kbd></div>
           <div class="shortcut-row"><span>JavaScript fetch example</span><kbd>!fetch</kbd></div>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Test runner -->
+  <div id="modal-tests" class="modal-backdrop hidden" role="presentation">
+    <div class="modal modal-lg" role="dialog" aria-modal="true" aria-labelledby="tests-title">
+      <div class="modal-head">
+        <div>
+          <h2 id="tests-title">Test runner</h2>
+          <p class="modal-sub">Writes your workspace text files to a temp folder, discovers unittest files (<code>test*.py</code> and <code>*_test.py</code>), runs them, and reports each case.</p>
+        </div>
+        <div class="modal-head-actions">
+          <button id="btn-tests-run" class="btn btn-primary btn-sm" type="button"><span class="btn-icon" data-icon="play"></span><span>Run tests</span></button>
+          <button class="icon-btn" type="button" data-close-modal="modal-tests" data-icon="x" title="Close" aria-label="Close tests"></button>
+        </div>
+      </div>
+      <div class="modal-body">
+        <div id="tests-status" class="modal-status" role="status">Run the suite to see results.</div>
+        <div id="tests-summary" class="tests-summary"></div>
+        <div id="tests-results" class="tests-results"></div>
+        <pre id="tests-output" class="tests-output hidden"></pre>
+      </div>
+    </div>
+  </div>
+
+  <!-- BYOK assistant -->
+  <div id="modal-assistant" class="modal-backdrop hidden" role="presentation">
+    <div class="modal modal-lg" role="dialog" aria-modal="true" aria-labelledby="assistant-title">
+      <div class="modal-head">
+        <div>
+          <h2 id="assistant-title">AI assistant <span class="modal-sub-tag">BYOK</span></h2>
+          <p class="modal-sub">Bring your own OpenAI-compatible key. It stays in this browser and is sent directly to the endpoint you choose.</p>
+        </div>
+        <button class="icon-btn" type="button" data-close-modal="modal-assistant" data-icon="x" title="Close" aria-label="Close assistant"></button>
+      </div>
+      <div class="modal-body">
+        <div class="form-grid">
+          <label class="field">
+            <span>API base URL</span>
+            <input id="assistant-base" class="text-input" type="text" spellcheck="false" autocomplete="off" placeholder="https://api.openai.com/v1">
+          </label>
+          <label class="field">
+            <span>Model</span>
+            <input id="assistant-model" class="text-input" type="text" spellcheck="false" autocomplete="off" placeholder="gpt-4o-mini">
+          </label>
+          <label class="field field-wide">
+            <span>API key</span>
+            <input id="assistant-key" class="text-input" type="password" autocomplete="off" spellcheck="false" placeholder="sk-…">
+          </label>
+        </div>
+        <label class="check-row"><input id="assistant-remember" type="checkbox"><span>Remember the key in this browser (localStorage; otherwise only for this tab)</span></label>
+        <label class="check-row"><input id="assistant-include-context" type="checkbox" checked><span>Include the active notebook or file as context</span></label>
+        <textarea id="assistant-prompt" class="assistant-prompt" rows="4" placeholder="Ask about your code, request a fix, or ask for a new cell…" spellcheck="false"></textarea>
+        <div class="form-actions">
+          <button id="btn-assistant-ask" class="btn btn-primary" type="button"><span class="btn-icon" data-icon="sparkles"></span><span>Ask</span></button>
+          <button id="btn-assistant-clear" class="btn" type="button">Clear conversation</button>
+        </div>
+        <div id="assistant-status" class="modal-status" role="status"></div>
+        <div id="assistant-response" class="assistant-response"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- What's new -->
+  <div id="modal-whatsnew" class="modal-backdrop hidden" role="presentation">
+    <div class="modal modal-lg" role="dialog" aria-modal="true" aria-labelledby="whatsnew-title">
+      <div class="modal-head">
+        <div>
+          <h2 id="whatsnew-title">What's new in PyForge</h2>
+          <p class="modal-sub">Recent upgrades to the notebook workstation.</p>
+        </div>
+        <button class="icon-btn" type="button" data-close-modal="modal-whatsnew" data-icon="x" title="Close" aria-label="Close changelog"></button>
+      </div>
+      <div class="modal-body">
+        <div id="whatsnew-body" class="whatsnew-body"></div>
       </div>
     </div>
   </div>

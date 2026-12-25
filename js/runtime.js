@@ -1,6 +1,7 @@
 // Main-thread client for the Pyodide worker.
 // Owns the worker lifecycle, a single FIFO job queue (cells, package installs,
-// package listings), shared stdin buffers and the Stop / Restart recovery path.
+// package listings, tests, kernel resets), shared stdin/debug buffers and the
+// Stop / Restart recovery path.
 
 import {
   BLOCKED_LIBRARIES,
@@ -10,6 +11,9 @@ import {
 
 const STDIN_BUFFER_BYTES = 65536;
 const STOP_GRACE_MS = 1800;
+export const DEBUG_CMD_STEP = 1;
+export const DEBUG_CMD_CONTINUE = 2;
+export const DEBUG_CMD_STOP = 3;
 
 export class RuntimeClient {
   constructor(handlers = {}) {
@@ -20,10 +24,12 @@ export class RuntimeClient {
     this.busy = false;
     this.current = null;
     this.seq = 0;
-    this.execCounter = 0;
+    this.kernelCounters = new Map();
     this.stdinCtl = null;
     this.stdinData = null;
     this.interruptBuf = null;
+    this.debugCtl = null;
+    this.debugPaused = false;
     this.stdinPending = false;
     this.stopTimer = null;
     this.stopRequested = false;
@@ -31,6 +37,7 @@ export class RuntimeClient {
     this.detail = '';
     this.info = { pyodideVersion: null, pythonVersion: null, localRuntime: false };
     this.started = false;
+    this.pendingWidgets = new Map();
   }
 
   // ---- lifecycle ----------------------------------------------------------
@@ -44,17 +51,22 @@ export class RuntimeClient {
   boot() {
     this.clearStopTimer();
     this.workerReady = false;
+    this.debugPaused = false;
+    this.kernelCounters.clear();
+    this.pendingWidgets.clear();
     if (this.worker) {
       try { this.worker.terminate(); } catch (err) { /* ignore */ }
       this.worker = null;
     }
 
     // SharedArrayBuffer only exists on cross-origin isolated pages. Without it
-    // the runtime still boots and runs; input() and hard interrupts are disabled.
+    // the runtime still boots and runs; input(), debugger stepping and hard
+    // interrupts are disabled.
     const hasSab = typeof SharedArrayBuffer !== 'undefined' && !!window.crossOriginIsolated;
     this.stdinCtl = hasSab ? new SharedArrayBuffer(8) : null;
     this.stdinData = hasSab ? new SharedArrayBuffer(STDIN_BUFFER_BYTES) : null;
     this.interruptBuf = hasSab ? new SharedArrayBuffer(4) : null;
+    this.debugCtl = hasSab ? new SharedArrayBuffer(4) : null;
     this.stdinPending = false;
 
     this.emitStatus('booting', 'Starting Python runtime…');
@@ -93,6 +105,7 @@ export class RuntimeClient {
       stdinCtrl: this.stdinCtl,
       stdinData: this.stdinData,
       interruptBuf: this.interruptBuf,
+      debugCtl: this.debugCtl,
       blocked: BLOCKED_LIBRARIES,
       importToPypi: IMPORT_TO_PYPI,
     });
@@ -115,6 +128,7 @@ export class RuntimeClient {
       this.worker = null;
     }
     this.workerReady = false;
+    this.debugPaused = false;
     this.emitStatus('error', message);
     this.handlers.onFatal?.(message);
     const job = this.current;
@@ -124,6 +138,8 @@ export class RuntimeClient {
     this.stdinPending = false;
     this.clearStopTimer();
     this.cancelQueued('Runtime stopped unexpectedly.');
+    for (const pending of this.pendingWidgets.values()) pending.resolve?.(null);
+    this.pendingWidgets.clear();
     if (job) {
       this.resolveJobFailure(job, 'The Python runtime stopped unexpectedly.', message);
     }
@@ -134,6 +150,7 @@ export class RuntimeClient {
     if (job.kind === 'run') {
       job.resolve?.({
         cellId: job.cellId,
+        kernelId: job.kernelId || 'default',
         ok: false,
         cancelled: true,
         outputs: [{
@@ -148,6 +165,17 @@ export class RuntimeClient {
       });
     } else if (job.kind === 'install') {
       job.resolve?.({ ok: false, blocked: [], installed: [], error: summary });
+    } else if (job.kind === 'tests') {
+      job.resolve?.({
+        ok: false,
+        tests: [],
+        summary: { total: 0, passed: 0, failed: 0, errors: 1, skipped: 0, files: 0, timeMs: 0, successful: false },
+        output: '',
+        note: '',
+        error: summary,
+      });
+    } else if (job.kind === 'reset') {
+      job.resolve?.({ ok: false, kernelId: job.kernelId });
     } else {
       job.resolve?.([]);
     }
@@ -161,12 +189,21 @@ export class RuntimeClient {
     this.handlers.onStatus?.({ state, detail });
   }
 
+  nextExecutionCount(kernelId) {
+    const key = String(kernelId || 'default');
+    const next = (this.kernelCounters.get(key) || 0) + 1;
+    this.kernelCounters.set(key, next);
+    return next;
+  }
+
   run(request) {
     return new Promise((resolve) => {
+      const kernelId = String(request.kernelId || 'default');
       if (this.state === 'idle') this.start();
       if (this.state === 'error') {
         resolve({
           cellId: request.cellId,
+          kernelId,
           ok: false,
           cancelled: false,
           outputs: [{
@@ -181,7 +218,32 @@ export class RuntimeClient {
         });
         return;
       }
-      this.queue.push({ kind: 'run', ...request, resolve });
+      this.queue.push({ kind: 'run', ...request, kernelId, resolve });
+      this.pump();
+    });
+  }
+
+  runTests(files = {}) {
+    return new Promise((resolve) => {
+      if (this.state === 'idle') this.start();
+      if (this.state === 'error') {
+        resolve({ ok: false, tests: [], summary: { total: 0, passed: 0, failed: 0, errors: 1, skipped: 0, files: 0, timeMs: 0, successful: false }, output: '', note: '', error: 'The Python runtime is not available.' });
+        return;
+      }
+      this.queue.push({ kind: 'tests', files, resolve });
+      this.pump();
+    });
+  }
+
+  resetKernel(kernelId = 'default') {
+    return new Promise((resolve) => {
+      const id = String(kernelId || 'default');
+      if (this.state === 'idle') this.start();
+      if (this.state === 'error') {
+        resolve({ ok: false, kernelId: id });
+        return;
+      }
+      this.queue.push({ kind: 'reset', kernelId: id, resolve });
       this.pump();
     });
   }
@@ -207,12 +269,29 @@ export class RuntimeClient {
     });
   }
 
-  inspect() {
+  inspect(kernelId = 'default') {
     return new Promise((resolve) => {
       if (this.state === 'idle') this.start();
       if (this.state === 'error' || !this.workerReady) return resolve([]);
-      this.queue.push({ kind: 'inspect', resolve });
+      this.queue.push({ kind: 'inspect', kernelId: String(kernelId || 'default'), resolve });
       this.pump();
+    });
+  }
+
+  widgetEvent(payload) {
+    return new Promise((resolve) => {
+      if (!this.worker || !this.workerReady || this.state === 'error') {
+        resolve(null);
+        return;
+      }
+      const id = `wreq_${++this.seq}`;
+      this.pendingWidgets.set(id, { resolve });
+      try {
+        this.worker.postMessage({ type: 'widget-event', id, payload: payload || {} });
+      } catch (err) {
+        this.pendingWidgets.delete(id);
+        resolve(null);
+      }
     });
   }
 
@@ -227,34 +306,45 @@ export class RuntimeClient {
     this.busy = true;
     this.stopRequested = false;
     this.stdinPending = false;
+    this.debugPaused = false;
     const id = `req_${++this.seq}`;
     job.id = id;
     this.current = job;
 
     if (job.kind === 'run') {
-      job.executionCount = ++this.execCounter;
+      job.executionCount = this.nextExecutionCount(job.kernelId);
       if (this.interruptBuf) {
         try { Atomics.store(new Int32Array(this.interruptBuf), 0, 0); } catch (err) { /* ignore */ }
       }
-      this.handlers.onRunStart?.({ cellId: job.cellId, executionCount: job.executionCount });
+      this.handlers.onRunStart?.({ cellId: job.cellId, kernelId: job.kernelId, executionCount: job.executionCount });
       this.emitStatus('busy', '');
       this.worker.postMessage({
         type: 'run',
         id,
         cellId: job.cellId,
+        kernelId: job.kernelId,
+        language: job.language || 'python',
         code: job.code,
         filename: job.filename,
         freshNamespace: !!job.freshNamespace,
         files: job.files || {},
         executionCount: job.executionCount,
+        breakpoints: Array.isArray(job.breakpoints) ? job.breakpoints : [],
+        debug: !!job.debug,
+        debugStep: !!job.debugStep,
       });
+    } else if (job.kind === 'tests') {
+      this.emitStatus('busy', 'Running tests…');
+      this.worker.postMessage({ type: 'run-tests', id, files: job.files || {} });
+    } else if (job.kind === 'reset') {
+      this.worker.postMessage({ type: 'reset-kernel', id, kernelId: job.kernelId });
     } else if (job.kind === 'install') {
       this.emitStatus('installing', 'Installing packages…');
       this.worker.postMessage({ type: 'install', id, specs: job.specs });
     } else if (job.kind === 'list') {
       this.worker.postMessage({ type: 'list', id });
     } else if (job.kind === 'inspect') {
-      this.worker.postMessage({ type: 'inspect', id });
+      this.worker.postMessage({ type: 'inspect', id, kernelId: job.kernelId });
     }
   }
 
@@ -289,6 +379,7 @@ export class RuntimeClient {
       case 'stream':
         this.handlers.onStream?.({
           cellId: message.cellId,
+          kernelId: message.kernelId || (this.current && this.current.kernelId) || 'default',
           name: message.name,
           text: message.text,
         });
@@ -302,9 +393,70 @@ export class RuntimeClient {
         });
         break;
 
+      case 'debug-pause':
+        this.debugPaused = true;
+        this.handlers.onDebugPause?.({
+          cellId: message.cellId || (this.current && this.current.cellId),
+          kernelId: message.kernelId || 'default',
+          filename: message.filename || '',
+          lineno: message.lineno || 0,
+          line: message.line || '',
+          locals: message.locals || {},
+        });
+        break;
+
+      case 'widget-result': {
+        const pending = this.pendingWidgets.get(message.id);
+        if (pending) {
+          this.pendingWidgets.delete(message.id);
+          pending.resolve?.({
+            widgetId: message.widgetId,
+            outputs: message.outputs || [],
+            group: message.group || null,
+            widget: message.widget || null,
+            groupWidget: message.groupWidget || null,
+          });
+        }
+        break;
+      }
+
       case 'run-result':
         this.finishRunJob(message);
         break;
+
+      case 'tests-result': {
+        const job = this.current;
+        this.clearStopTimer();
+        this.busy = false;
+        this.current = null;
+        this.stopRequested = false;
+        if (job && job.kind === 'tests') {
+          job.resolve?.({
+            ok: !!message.ok,
+            tests: message.tests || [],
+            summary: message.summary || {},
+            output: message.output || '',
+            note: message.note || '',
+            error: message.error || null,
+          });
+        }
+        this.pump();
+        break;
+      }
+
+      case 'kernel-reset': {
+        const job = this.current;
+        this.clearStopTimer();
+        this.busy = false;
+        this.current = null;
+        this.stopRequested = false;
+        if (job && job.kind === 'reset') {
+          if (message.ok !== false) this.kernelCounters.delete(job.kernelId);
+          job.resolve?.({ ok: message.ok !== false, kernelId: job.kernelId });
+        }
+        this.pump();
+        break;
+      }
 
       case 'install-result': {
         const job = this.current;
@@ -348,7 +500,7 @@ export class RuntimeClient {
       }
 
       case 'packages-changed':
-        this.handlers.onPackagesChanged?.();
+        this.handlers.onPackagesChanged?.({ installed: message.installed || [] });
         break;
 
       case 'fatal':
@@ -366,6 +518,7 @@ export class RuntimeClient {
     this.busy = false;
     this.current = null;
     this.stdinPending = false;
+    this.debugPaused = false;
     const stopRequested = this.stopRequested;
     this.stopRequested = false;
     if (!job || job.kind !== 'run') {
@@ -386,6 +539,7 @@ export class RuntimeClient {
     const result = {
       cellId: job.cellId,
       requestedCellId: job.cellId,
+      kernelId: job.kernelId || 'default',
       ok: stopRequested && !ok ? false : ok,
       outputs,
       executionCount: message.executionCount || job.executionCount,
@@ -395,6 +549,17 @@ export class RuntimeClient {
     };
     job.resolve?.(result);
     this.pump();
+  }
+
+  // ---- debugger -----------------------------------------------------------
+
+  debugCommand(command) {
+    if (!this.debugCtl) return false;
+    const ctl = new Int32Array(this.debugCtl);
+    Atomics.store(ctl, 0, Number(command) || DEBUG_CMD_CONTINUE);
+    Atomics.notify(ctl, 0, 1);
+    this.debugPaused = false;
+    return true;
   }
 
   // ---- stdin --------------------------------------------------------------
@@ -426,6 +591,7 @@ export class RuntimeClient {
       if (job.kind === 'run') {
         job.resolve?.({
           cellId: job.cellId,
+          kernelId: job.kernelId || 'default',
           ok: false,
           cancelled: true,
           outputs: [],
@@ -435,6 +601,10 @@ export class RuntimeClient {
         });
       } else if (job.kind === 'install') {
         job.resolve?.({ ok: false, blocked: [], installed: [], error: reason });
+      } else if (job.kind === 'tests') {
+        job.resolve?.({ ok: false, tests: [], summary: { total: 0, passed: 0, failed: 0, errors: 0, skipped: 0, files: 0, timeMs: 0, successful: false }, output: '', note: '', error: reason });
+      } else if (job.kind === 'reset') {
+        job.resolve?.({ ok: false, kernelId: job.kernelId });
       } else {
         job.resolve?.([]);
       }
@@ -450,6 +620,11 @@ export class RuntimeClient {
 
     this.stopRequested = true;
     this.emitStatus('stopping', 'Stopping…');
+
+    if (this.debugPaused) {
+      this.debugCommand(DEBUG_CMD_STOP);
+      this.debugPaused = false;
+    }
 
     if (job.kind === 'run') {
       if (this.interruptBuf) {
@@ -477,14 +652,15 @@ export class RuntimeClient {
     this.current = null;
     this.stopRequested = false;
     this.stdinPending = false;
+    this.debugPaused = false;
 
     this.cancelQueued('Cancelled');
-    this.execCounter = 0;
     this.boot();
 
     if (job.kind === 'run') {
       job.resolve?.({
         cellId: job.cellId,
+        kernelId: job.kernelId || 'default',
         ok: false,
         cancelled: true,
         hardRestart: true,
@@ -504,6 +680,10 @@ export class RuntimeClient {
       });
     } else if (job.kind === 'install') {
       job.resolve?.({ ok: false, blocked: [], installed: [], error: 'Cancelled — the runtime was restarted.' });
+    } else if (job.kind === 'tests') {
+      job.resolve?.({ ok: false, tests: [], summary: { total: 0, passed: 0, failed: 0, errors: 0, skipped: 0, files: 0, timeMs: 0, successful: false }, output: '', note: '', error: 'Cancelled — the runtime was restarted.' });
+    } else if (job.kind === 'reset') {
+      job.resolve?.({ ok: false, kernelId: job.kernelId });
     } else {
       job.resolve?.([]);
     }
@@ -517,12 +697,13 @@ export class RuntimeClient {
     this.current = null;
     this.stopRequested = false;
     this.stdinPending = false;
-    this.execCounter = 0;
+    this.debugPaused = false;
     this.boot();
     if (job) {
       if (job.kind === 'run') {
         job.resolve?.({
           cellId: job.cellId,
+          kernelId: job.kernelId || 'default',
           ok: false,
           cancelled: true,
           outputs: [],
@@ -532,6 +713,10 @@ export class RuntimeClient {
         });
       } else if (job.kind === 'install') {
         job.resolve?.({ ok: false, blocked: [], installed: [], error: 'Cancelled — the runtime was restarted.' });
+      } else if (job.kind === 'tests') {
+        job.resolve?.({ ok: false, tests: [], summary: { total: 0, passed: 0, failed: 0, errors: 0, skipped: 0, files: 0, timeMs: 0, successful: false }, output: '', note: '', error: 'Cancelled — the runtime was restarted.' });
+      } else if (job.kind === 'reset') {
+        job.resolve?.({ ok: false, kernelId: job.kernelId });
       } else {
         job.resolve?.([]);
       }

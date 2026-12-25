@@ -221,6 +221,27 @@ function setupMonaco(monaco) {
   });
 
   registerTemplateCompletions(monaco);
+  registerSqlCompletions(monaco);
+}
+
+function registerSqlCompletions(monaco) {
+  const keywords = ['SELECT', 'FROM', 'WHERE', 'GROUP BY', 'ORDER BY', 'LIMIT', 'JOIN', 'LEFT JOIN', 'ON', 'INSERT INTO', 'UPDATE', 'DELETE FROM', 'CREATE TABLE', 'DROP TABLE', 'COUNT(*)', 'SUM(', 'AVG(', 'AS'];
+  monaco.languages.registerCompletionItemProvider('sql', {
+    triggerCharacters: [],
+    provideCompletionItems(model, position) {
+      const word = model.getWordUntilPosition(position);
+      const range = new monaco.Range(position.lineNumber, word.startColumn, position.lineNumber, word.endColumn);
+      return {
+        suggestions: keywords.map((kw) => ({
+          label: kw,
+          kind: monaco.languages.CompletionItemKind.Keyword,
+          insertText: kw,
+          range,
+          sortText: `z_${kw}`,
+        })),
+      };
+    },
+  });
 }
 
 // ---- "!" template expansion -------------------------------------------------
@@ -366,18 +387,66 @@ function baseOptions(language, extra = {}) {
   };
 }
 
+// ---- debugger breakpoints ---------------------------------------------------
+
+export function getEditorBreakpoints(editor) {
+  return Array.isArray(editor && editor._pfBreakpoints) ? editor._pfBreakpoints.slice() : [];
+}
+
+export function setEditorBreakpoints(editor, lines = []) {
+  if (!editor) return [];
+  const monaco = window.monaco;
+  const clean = Array.from(new Set((lines || []).map((n) => Number(n)).filter((n) => Number.isInteger(n) && n > 0))).sort((a, b) => a - b);
+  editor._pfBreakpoints = clean;
+  if (!monaco) return clean;
+  const decorations = clean.map((line) => ({
+    range: new monaco.Range(line, 1, line, 1),
+    options: {
+      glyphMarginClassName: 'pf-breakpoint-glyph',
+      glyphMarginHoverMessage: { value: 'Breakpoint — click to remove' },
+      stickiness: monaco.editor.TrackedRangeStickiness.NeverGrowsWhenTypingAtEdges,
+    },
+  }));
+  try {
+    if (editor._pfBreakpointCollection) editor._pfBreakpointCollection.set(decorations);
+    else editor._pfBreakpointCollection = editor.createDecorationsCollection(decorations);
+  } catch (err) {
+    try {
+      editor.deltaDecorations(editor._pfBreakpointIds || [], decorations);
+    } catch (err2) { /* ignore */ }
+  }
+  return clean;
+}
+
+function toggleEditorBreakpoint(editor, lineNumber) {
+  const current = getEditorBreakpoints(editor);
+  const next = current.includes(lineNumber)
+    ? current.filter((n) => n !== lineNumber)
+    : [...current, lineNumber];
+  return setEditorBreakpoints(editor, next);
+}
+
+export function setEditorLanguage(editor, language) {
+  const monaco = window.monaco;
+  if (!monaco || !editor) return;
+  const model = editor.getModel();
+  if (model) monaco.editor.setModelLanguage(model, language === 'markdown' ? 'markdown' : language);
+}
+
 // Editor for notebook cells: grows to fit content, no scrollbars of its own.
-export function createCellEditor(container, { value = '', language = 'python', readOnly = false, ariaLabel = 'Code cell', onFocus = null } = {}) {
+export function createCellEditor(container, { value = '', language = 'python', readOnly = false, ariaLabel = 'Code cell', onFocus = null, breakpoints = [], onBreakpointChange = null } = {}) {
   const monaco = window.monaco;
   if (!monaco) throw new Error('Monaco is not loaded.');
+  const isCode = language !== 'markdown';
   const editor = monaco.editor.create(container, baseOptions(language, {
     value,
     readOnly,
+    glyphMargin: isCode,
     scrollbar: { vertical: 'hidden', horizontal: 'hidden', alwaysConsumeMouseWheel: false, handleMouseWheel: false },
     scrollbarAlwaysConsumeMouseWheel: false,
     ariaLabel,
     cursorWidth: 2,
-    lineNumbers: language === 'markdown' ? 'off' : 'on',
+    lineNumbers: isCode ? 'on' : 'off',
   }));
 
   const resize = () => {
@@ -390,10 +459,23 @@ export function createCellEditor(container, { value = '', language = 'python', r
   editor.onDidContentSizeChange(resize);
   resize();
 
+  if (isCode) {
+    editor._pfBreakpoints = [];
+    setEditorBreakpoints(editor, breakpoints);
+    editor.onMouseDown((event) => {
+      if (!event || !event.target) return;
+      if (event.target.type !== monaco.editor.MouseTargetType.GUTTER_GLYPH_MARGIN) return;
+      const line = event.target.position ? event.target.position.lineNumber : null;
+      if (!line) return;
+      const next = toggleEditorBreakpoint(editor, line);
+      if (typeof onBreakpointChange === 'function') onBreakpointChange(next);
+    });
+  }
+
   // Shift/Ctrl/Alt+Enter are handled once, centrally, in app.js. Per-editor
   // addCommand registrations collide across multiple standalone editors
   // (the last created editor wins), which ran the wrong cell.
-  if (language !== 'markdown') bindTemplateEntry(editor, container);
+  if (isCode) bindTemplateEntry(editor, container);
   if (onFocus) editor.onDidFocusEditorText(() => onFocus());
   editor.onDidFocusEditorWidget(() => {
     container.classList.add('focused');

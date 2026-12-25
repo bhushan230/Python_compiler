@@ -1,13 +1,16 @@
-/* PyForge app-shell service worker.
+/* PyForge app-shell + wheel-cache service worker.
  * - Caches the shell for offline use (network-first for app files/navigation,
  *   cache-first for vendor assets).
+ * - Caches PyPI / jsDelivr downloads in a persistent wheel cache so installed
+ *   pure-Python packages re-install offline.
  * - Re-wraps every same-origin response with COOP/COEP/CORP headers so GitHub
  *   Pages becomes cross-origin isolated (SharedArrayBuffer + input() + Stop).
  * - Never touches /__live__/ (the live preview worker owns that scope).
  */
 
-const VERSION = '1.1.0';
+const VERSION = '1.2.0';
 const SHELL_CACHE = `pyforge-shell-${VERSION}`;
+const WHEEL_CACHE = 'pyforge-wheels-1';
 const SHELL_FILES = [
   './',
   'index.html',
@@ -34,12 +37,26 @@ const SHELL_FILES = [
   'js/export-html.js',
   'js/live-server.js',
   'js/templates.js',
+  'js/outline.js',
+  'js/findreplace.js',
+  'js/diff.js',
+  'js/localfolder.js',
+  'js/grid.js',
+  'js/assistant.js',
+  'js/collab.js',
+  'js/jscell.js',
+  'js/pkgcache.js',
+  'js/changelog.js',
   'vendor/marked.esm.js',
   'vendor/purify.es.mjs',
+  'vendor/sql/sql-wasm.js',
+  'vendor/sql/sql-wasm.wasm',
   'icons/icon-192.png',
   'icons/icon-512.png',
   'icons/icon-maskable-512.png',
 ];
+
+const WHEEL_HOSTS = ['pypi.org', 'files.pythonhosted.org', 'cdn.jsdelivr.net'];
 
 const ISOLATION_HEADERS = {
   'Cross-Origin-Opener-Policy': 'same-origin',
@@ -92,6 +109,26 @@ function isCacheable(response) {
   return response && response.ok && response.status === 200;
 }
 
+function isWheelUrl(url) {
+  return WHEEL_HOSTS.some((host) => url.hostname === host || url.hostname.endsWith(`.${host}`));
+}
+
+async function wheelCacheFirst(request) {
+  let cache;
+  try {
+    cache = await caches.open(WHEEL_CACHE);
+  } catch (err) {
+    return fetch(request);
+  }
+  const cached = await cache.match(request);
+  if (cached) return cached;
+  const response = await fetch(request);
+  if (response && response.ok && response.status === 200 && response.type !== 'opaque') {
+    cache.put(request, response.clone()).catch(() => {});
+  }
+  return response;
+}
+
 async function networkFirst(request, cache) {
   try {
     const response = await fetch(request);
@@ -136,7 +173,12 @@ self.addEventListener('fetch', (event) => {
   } catch (err) {
     return;
   }
-  if (url.origin !== self.location.origin) return;
+  if (url.origin !== self.location.origin) {
+    if (isWheelUrl(url)) {
+      event.respondWith(wheelCacheFirst(request).catch(() => new Response('Offline', { status: 503 })));
+    }
+    return;
+  }
   if (url.pathname.includes('/__live__/')) return;
 
   const scopePath = new URL(self.registration.scope).pathname;
@@ -148,4 +190,39 @@ self.addEventListener('fetch', (event) => {
     if (isVendor) return cacheFirst(request, cache);
     return networkFirst(request, cache);
   })());
+});
+
+self.addEventListener('message', (event) => {
+  const data = event.data || {};
+  if (data.type === 'wheel-cache-stats') {
+    const respond = (stats) => {
+      try {
+        if (event.ports && event.ports[0]) event.ports[0].postMessage(stats);
+        else if (event.source && event.source.postMessage) event.source.postMessage({ type: 'wheel-cache-stats', id: data.id, ...stats });
+      } catch (err) { /* ignore */ }
+    };
+    (async () => {
+      try {
+        const cache = await caches.open(WHEEL_CACHE);
+        const requests = await cache.keys();
+        let bytes = 0;
+        for (const req of requests.slice(0, 200)) {
+          try {
+            const res = await cache.match(req);
+            if (res) bytes += (await res.clone().arrayBuffer()).byteLength;
+          } catch (err) { /* skip */ }
+        }
+        respond({ id: data.id, count: requests.length, bytes });
+      } catch (err) {
+        respond({ id: data.id, count: 0, bytes: 0 });
+      }
+    })();
+    return;
+  }
+  if (data.type === 'clear-wheel-cache') {
+    event.waitUntil(caches.delete(WHEEL_CACHE));
+  }
+  if (data.type === 'SKIP_WAITING') {
+    self.skipWaiting();
+  }
 });

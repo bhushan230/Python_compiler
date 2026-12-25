@@ -4,6 +4,8 @@ PyForge is a browser-based Python notebook and compiler. It runs CPython 3.13 th
 
 Everything runs locally in the browser tab. Workspace files, settings and theme are saved in IndexedDB (with a localStorage fallback) and nothing is uploaded to a server.
 
+Current version: **1.2.0** (Waves 1–3 notebook workstation).
+
 ## Features
 
 - **Real Python in the browser** — Pyodide 0.29.5 / CPython 3.13.2, running in a Web Worker so the UI never freezes.
@@ -27,7 +29,35 @@ Everything runs locally in the browser tab. Workspace files, settings and theme 
 - **Files and scripts** — file tree with folders, upload, rename, delete, autosave; open and run `.py` scripts; view `.csv`, `.json`, `.md`, `.txt` and other text files. Files created or modified from Python (`open("out.txt", "w")`) sync back into the sidebar.
 - **Editor** — Monaco 0.52.2 with syntax highlighting, Python completions, Ctrl+S save, Ctrl+Enter run script.
 - **Light / dark / auto theme** and a responsive layout with a mobile sidebar drawer.
-- **Zero build step** — plain HTML, CSS and ES modules. Third-party libraries are vendored under `vendor/` (Pyodide, Monaco, marked, DOMPurify, coi-serviceworker) so the app also works offline from the local server.
+- **Zero build step** — plain HTML, CSS and ES modules. Third-party libraries are vendored under `vendor/` (Pyodide, Monaco, marked, DOMPurify, coi-serviceworker, Plotly, sql.js) so the app also works offline from the local server.
+
+### Wave 1 — notebook workstation
+
+- **Streaming output** — stdout/stderr stream into the cell while it runs, with live stderr styling.
+- **Offline wheel cache** — installed pure-Python wheels are cached in the service worker (`pyforge-wheels-1`) so packages reinstall offline; the Packages panel shows cache size, recent installs and a clear-cache button.
+- **Editable dataframe grid** — open any CSV/TSV file and switch to **Table view** to edit cells, add/delete rows and columns, see column stats, and write the CSV back to the workspace.
+- **Drag reorder + multi-select** — drag cells by their handle; select multiple cells with checkboxes or Ctrl/Cmd-click and run, move, duplicate or delete them together.
+- **Outline** — a notebook outline panel listing Markdown headings and code cells for quick jumps.
+- **Find & replace** — workspace-wide find bar with match count, next/prev, replace one and replace all.
+- **Update toast + What's New** — a new service-worker version shows a toast with a changelog modal; seen version is remembered.
+- **CI** — GitHub Actions runs the Node unit suite and the Playwright browser E2E suite.
+
+### Wave 2 — debugging, sync and assistant
+
+- **Debugger** — set breakpoints in the gutter, run with **Debug**, pause at breakpoints or step from the first line, inspect locals, step/continue/stop (uses `SharedArrayBuffer` + `Atomics.wait`; needs cross-origin isolation).
+- **GitHub pull** — compare the workspace against a remote branch, review per-file diffs, pick files and apply them after an explicit confirmation dialog.
+- **Two-way local folder sync** — connect a local folder with the File System Access API, merge both sides, push/pull changes, resolve conflicts (workspace wins on first sync) and remember the folder handle in IndexedDB.
+- **SQL cells** — switch a cell's language to SQL; queries run against an in-memory SQLite database built from the workspace's CSV/TSV files using vendored sql.js (Pyodide 0.29.x has no `sqlite3` module). Results render as HTML/plain tables capped at 500 rows.
+- **Test runner** — discovers `test*.py` / `*_test.py` files, runs `unittest` in the worker and shows pass/fail/error/skip counts, timings and failure messages.
+- **BYOK assistant** — bring your own OpenAI-compatible endpoint, model and API key; the key stays in sessionStorage unless "Remember" is checked, and code blocks can be inserted straight into the notebook.
+
+### Wave 3 — kernels, rich output and collaboration
+
+- **Per-notebook kernels** — each notebook gets its own Python namespace and execution counter; the toolbar chip shows the active kernel and **Restart kernel** clears only that notebook's variables.
+- **Interactive Plotly** — Plotly figures render lazily with the vendored Plotly bundle, themed to light/dark mode; SVG outputs from `IPython.display.SVG` render as sanitized inline SVG.
+- **Collaboration** — same-browser tabs share presence and live cell edits over a `BroadcastChannel` (`pyforge-collab`), with collaborator chips and remote-edit highlighting.
+- **Widgets** — built-in `ipywidgets` shim (sliders, text, checkbox, dropdown, button, `interact`/`interactive`) rendered as live controls whose events re-run Python handlers and update outputs.
+- **Multi-language cells** — Python, JavaScript and SQL cells in one notebook; language is stored per cell and round-trips through `.ipynb` metadata.
 
 ## Run locally
 
@@ -73,7 +103,17 @@ PORT=8090 node serve.mjs
 | `js/snippets.js` | Snippet library data and filtering |
 | `js/export-html.js` | Standalone HTML notebook export |
 | `js/templates.js` | `!` template definitions and line-trigger expansion |
-| `sw.js` | App-shell service worker: offline cache + COOP/COEP re-wrapping |
+| `js/outline.js` | Notebook outline extraction and rendering helpers |
+| `js/findreplace.js` | Workspace find/replace matching and replacement helpers |
+| `js/diff.js` | Line diff and workspace-vs-remote comparison helpers |
+| `js/localfolder.js` | File System Access folder walking, merge and sync helpers |
+| `js/grid.js` | Editable CSV/TSV dataframe grid model and CSV writer |
+| `js/assistant.js` | BYOK assistant request builder, storage and response parsing |
+| `js/collab.js` | BroadcastChannel presence and live-edit client |
+| `js/jscell.js` | JavaScript cell runner and output capture |
+| `js/pkgcache.js` | Offline wheel-cache stats, history and cache helpers |
+| `js/changelog.js` | Version changelog entries and seen-version helpers |
+| `sw.js` | App-shell service worker: offline cache, wheel cache, update flow + COOP/COEP re-wrapping |
 | `__live__/sw.js` | Live preview service worker (scope `__live__/`) |
 | `manifest.webmanifest` | PWA manifest |
 | `serve.mjs` | Local static server with COOP/COEP headers and runtime config |
@@ -81,6 +121,11 @@ PORT=8090 node serve.mjs
 | `tests/unit.test.mjs` | Node test suite for workspace, ipynb and config logic |
 | `tests/features.test.mjs` | Node tests for ZIP, CSV, share, GitHub, backup, snippets, templates and more |
 | `tests/templates.test.mjs` | Node tests for `!` template triggers and expansion |
+| `tests/waves.test.mjs` | Node tests for Wave 1–3 modules (outline, find/replace, diff, grid, assistant, collab, JS cells, wheel cache, changelog, storage/ipynb language fields) |
+| `tests/e2e/smoke.spec.mjs` | Playwright smoke suite: boot, streaming, JS/SQL cells, editable grid, outline/find/multi-select/drag |
+| `tests/e2e/waves.spec.mjs` | Playwright suite for debugger, test runner, assistant, packages cache, What's New, GitHub pull, folder sync, widgets, Plotly/SVG, kernels and collaboration |
+| `playwright.config.mjs` | Playwright config (starts `serve.mjs` on port 8090 unless `PF_URL` is set) |
+| `.github/workflows/ci.yml` | GitHub Actions CI: unit tests + Playwright E2E |
 
 ### Runtime behaviour
 
@@ -103,9 +148,20 @@ The deployed site at <https://bhushan230.github.io/Python_compiler/> serves Pyod
 Unit tests (Node's built-in test runner, no dependencies):
 
 ```bash
-node --test tests/
+npm test
+# or: node --test tests/*.test.mjs
 ```
 
-The suite covers workspace tree/path helpers (including the root-path regression), filename sanitisation, workspace normalisation, blocked-library messages, `.ipynb` import/export, `.py` export, ZIP backup/restore, CSV parsing, table enhancements, share links, GitHub push planning, snippets, templates and HTML export.
+The suite covers workspace tree/path helpers (including the root-path regression), filename sanitisation, workspace normalisation, blocked-library messages, `.ipynb` import/export, `.py` export, ZIP backup/restore, CSV parsing, table enhancements, share links, GitHub push planning, snippets, templates, HTML export, and the Wave 1–3 modules (outline, find/replace, diff, editable grid, assistant, collaboration, JS cells, wheel cache, changelog, cell language/kernel metadata).
 
-End-to-end checks were run with Playwright against a local server: initial boot and Welcome notebook (pandas table, Matplotlib plot, scikit-learn, `input()`, blocked TensorFlow message), Stop/Restart, `%pip install` and the Packages panel, file creation/edit/rename/delete/upload/download, Python-created file sync, Markdown cells, persistence across reload, mobile/tablet layouts, light/dark themes, `coi-serviceworker.js` isolation, PWA offline reload, `!` templates, Shift+Enter selected-cell-only execution, snippets, variable inspector, REPL, CSV table sorting/filtering, plot lightbox zoom, HTML export, share-link import, ZIP backup/restore, folder upload and drag-drop, workspace search, multi-tab sync, live preview with auto-reload, mocked GitHub pushes with permission gating and branch creation, and offline service-worker reload while cross-origin isolated.
+Browser E2E tests (Playwright, Chromium):
+
+```bash
+npm install
+npx playwright install chromium
+npm run test:e2e
+```
+
+`playwright.config.mjs` starts `PORT=8090 node serve.mjs` automatically unless `PF_URL` points at an already-running server. Set `PF_CHROME=/path/to/chrome` to use a local Chrome binary instead of Playwright's bundled Chromium. The E2E suites cover boot/isolation, streaming, JS/SQL cells, editable grid, outline/find/multi-select/drag, debugger pause/step/stop, unittest runner, BYOK assistant, wheel cache stats/history/clear, What's New toast/modal, GitHub pull compare/diff/apply, local folder sync, widgets, Plotly/SVG rendering, per-notebook kernels and cross-tab collaboration.
+
+CI (`.github/workflows/ci.yml`) runs `npm test` and `npm run test:e2e` on pushes and pull requests to `main`.
