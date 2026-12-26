@@ -94,6 +94,9 @@ function normalizeCell(raw) {
 }
 
 export function parseIpynb(text, filename = 'Untitled.ipynb') {
+  if (!String(text || '').trim()) {
+    return { ok: true, notebook: createNotebookNode(filename, [createCell('code', '')]), nbformat: 4 };
+  }
   let raw;
   try {
     raw = JSON.parse(String(text));

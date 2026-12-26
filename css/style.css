@@ -5066,3 +5066,33 @@ select.text-input {
 .monaco-editor .suggest-widget .monaco-list .monaco-list-row .suggest-icon {
   flex: 0 0 auto;
 }
+
+
+/* Empty-file indicator + editor hint (VS Code style) */
+.tree-empty-badge {
+  flex: none;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-dim, #8a93a6);
+  border: 1px solid var(--border, #2a3347);
+  border-radius: 999px;
+  padding: 1px 6px;
+  margin-right: 2px;
+}
+
+.file-editor {
+  position: relative;
+}
+
+.editor-empty-hint {
+  position: absolute;
+  top: 34px;
+  left: 62px;
+  z-index: 5;
+  pointer-events: none;
+  font-size: 13px;
+  font-style: italic;
+  color: var(--text-dim, #8a93a6);
+}
