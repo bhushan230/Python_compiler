@@ -125,7 +125,7 @@ PORT=8090 node serve.mjs
 | `tests/e2e/smoke.spec.mjs` | Playwright smoke suite: boot, streaming, JS/SQL cells, editable grid, outline/find/multi-select/drag |
 | `tests/e2e/waves.spec.mjs` | Playwright suite for debugger, test runner, assistant, packages cache, What's New, GitHub pull, folder sync, widgets, Plotly/SVG, kernels and collaboration |
 | `playwright.config.mjs` | Playwright config (starts `serve.mjs` on port 8090 unless `PF_URL` is set) |
-| `.github/workflows/ci.yml` | GitHub Actions CI: unit tests + Playwright E2E |
+| `ci/ci.yml` | GitHub Actions CI definition (unit tests + Playwright E2E). Copy to `.github/workflows/ci.yml` and push with a token that has `workflow` scope. |
 
 ### Runtime behaviour
 
@@ -164,4 +164,4 @@ npm run test:e2e
 
 `playwright.config.mjs` starts `PORT=8090 node serve.mjs` automatically unless `PF_URL` points at an already-running server. Set `PF_CHROME=/path/to/chrome` to use a local Chrome binary instead of Playwright's bundled Chromium. The E2E suites cover boot/isolation, streaming, JS/SQL cells, editable grid, outline/find/multi-select/drag, debugger pause/step/stop, unittest runner, BYOK assistant, wheel cache stats/history/clear, What's New toast/modal, GitHub pull compare/diff/apply, local folder sync, widgets, Plotly/SVG rendering, per-notebook kernels and cross-tab collaboration.
 
-CI (`.github/workflows/ci.yml`) runs `npm test` and `npm run test:e2e` on pushes and pull requests to `main`.
+CI (`ci/ci.yml`) runs `npm test` and `npm run test:e2e` on pushes and pull requests to `main`. GitHub blocks OAuth tokens without `workflow` scope from writing `.github/workflows/`, so copy `ci/ci.yml` to `.github/workflows/ci.yml` and commit it with a token that has that scope (or paste it in the GitHub web editor).
