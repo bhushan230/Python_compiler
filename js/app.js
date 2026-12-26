@@ -531,6 +531,17 @@ function buildTreeRow(node, depth, expanded, activeId) {
   name.textContent = node.name;
   name.title = node.name;
 
+  const emptyBadge = document.createElement('span');
+  emptyBadge.className = 'tree-empty-badge';
+  emptyBadge.textContent = 'empty';
+  const cellTextOf = (c) => (typeof c?.source === 'string' ? c.source : Array.isArray(c?.source) ? c.source.join('') : String(c?.text || ''));
+  const isEmptyNode = node.type === 'file'
+    ? !(node.content || '')
+    : node.type === 'notebook'
+      ? !(node.cells || []).some((c) => cellTextOf(c).trim())
+      : false;
+  if (!isEmptyNode) emptyBadge.style.display = 'none';
+
   const actions = document.createElement('div');
   actions.className = 'tree-actions';
   const mkAction = (act, label, cls, iconName) => {
@@ -543,6 +554,12 @@ function buildTreeRow(node, depth, expanded, activeId) {
     btn.innerHTML = icon(iconName, 13);
     return btn;
   };
+  if (isFolder) {
+    actions.append(
+      mkAction('newFile', 'New File in this folder', '', 'filePlus'),
+      mkAction('newFolder', 'New Folder in this folder', '', 'folderPlus'),
+    );
+  }
   actions.append(
     mkAction('rename', 'Rename', '', 'pencil'),
     mkAction('delete', 'Delete', 'tree-delete', 'trash'),
@@ -556,9 +573,9 @@ function buildTreeRow(node, depth, expanded, activeId) {
     run.title = `Run notebook ${node.name}`;
     run.setAttribute('aria-label', `Run notebook ${node.name}`);
     run.innerHTML = icon('play', 11);
-    row.append(chev, ic, name, run, actions);
+    row.append(chev, ic, name, emptyBadge, run, actions);
   } else {
-    row.append(chev, ic, name, actions);
+    row.append(chev, ic, name, emptyBadge, actions);
   }
   return row;
 }
@@ -625,7 +642,7 @@ function updateActiveDocHeader(node) {
   $('doc-kind').textContent = node.type === 'notebook' ? 'Notebook' : fileKindLabel(node.name);
   if (state.fileView && state.fileView.nodeId === node.id) {
     $('file-view-name').textContent = getNodePath(state.workspace.root, node.id) || node.name;
-    $('file-view-meta').textContent = fileLanguage(node.name);
+    $('file-view-meta').textContent = fileLanguage(node.name) + (!(node.content || '') ? ' · Empty file' : '');
     const isPython = node.name.toLowerCase().endsWith('.py');
     const runBtn = $('btn-run-script');
     if (runBtn) runBtn.classList.toggle('hidden', !isPython);
@@ -747,6 +764,30 @@ function createNewFolder() {
   renameNode(folder);
 }
 
+function createFileInFolder(folder) {
+  if (!folder || folder.type !== 'folder') return;
+  const name = uniqueChildName(folder, 'untitled.txt');
+  const node = createFileNode(name, '');
+  folder.children.push(node);
+  if (!state.workspace.expandedFolders.includes(folder.id)) state.workspace.expandedFolders.push(folder.id);
+  renderTree();
+  openNode(node.id);
+  markDirty();
+  renameNode(node);
+}
+
+function createFolderInFolder(folder) {
+  if (!folder || folder.type !== 'folder') return;
+  const name = uniqueChildName(folder, 'New Folder');
+  const node = createFolderNode(name);
+  folder.children.push(node);
+  if (!state.workspace.expandedFolders.includes(folder.id)) state.workspace.expandedFolders.push(folder.id);
+  if (!state.workspace.expandedFolders.includes(node.id)) state.workspace.expandedFolders.push(node.id);
+  renderTree();
+  markDirty();
+  renameNode(node);
+}
+
 function downloadText(filename, text, mime = 'text/plain') {
   const blob = new Blob([text], { type: `${mime};charset=utf-8` });
   const url = URL.createObjectURL(blob);
@@ -794,6 +835,7 @@ async function handleUpload(fileList) {
   const files = Array.from(fileList || []);
   if (!files.length) return;
   let added = 0;
+  let emptyCount = 0;
   let lastNode = null;
   for (const file of files) {
     if (file.size > CONFIG.limits.maxUploadBytes) {
@@ -823,12 +865,14 @@ async function handleUpload(fileList) {
       state.workspace.root.children.push(parsed.notebook);
       lastNode = parsed.notebook;
       added += 1;
+      if (!text.trim()) emptyCount += 1;
     } else {
       const name = uniqueChildName(state.workspace.root, base);
       const node = createFileNode(name, text);
       state.workspace.root.children.push(node);
       lastNode = node;
       added += 1;
+      if (!text) emptyCount += 1;
     }
   }
   $('file-upload').value = '';
@@ -836,7 +880,7 @@ async function handleUpload(fileList) {
     renderTree();
     markDirty();
     if (lastNode) openNode(lastNode.id);
-    toast(`Added ${added} file${added === 1 ? '' : 's'}.`, 'success', 2400);
+    toast(`Added ${added} file${added === 1 ? '' : 's'}${emptyCount ? ` (${emptyCount} empty file${emptyCount === 1 ? '' : 's'} accepted — khaali file khul gayi hai)` : ''}.`, 'success', 3200);
   }
 }
 
@@ -2357,6 +2401,19 @@ function openFileView(node) {
   csvBtn.textContent = 'Table view';
   state.fileRun = { active: false, token: state.fileRunSeq, cellId: null, liveEl: null };
 
+  const emptyHint = document.createElement('div');
+  emptyHint.className = 'editor-empty-hint';
+  emptyHint.textContent = 'Ye file khaali hai — yahan se type karna shuru karo…';
+  $('file-editor').appendChild(emptyHint);
+  const syncEmptyHint = () => {
+    const empty = !(editorRefValue());
+    emptyHint.style.display = empty ? '' : 'none';
+    $('file-view-meta').textContent = fileLanguage(node.name) + (empty ? ' · Empty file' : '');
+  };
+  function editorRefValue() {
+    return state.fileView && state.fileView.editor ? state.fileView.editor.getValue() : (node.content || '');
+  }
+
   const editor = createFileEditor($('file-editor'), {
     value: node.content || '',
     language: fileLanguage(node.name),
@@ -2372,7 +2429,9 @@ function openFileView(node) {
     if (state.syncingEditor) return;
     node.content = editor.getValue();
     markDirty();
+    syncEmptyHint();
   });
+  syncEmptyHint();
   state.fileView = { nodeId: node.id, editor, node, csvMode: false };
 }
 
@@ -6679,6 +6738,8 @@ function onTreeClick(event) {
     if (!found) return;
     if (actionBtn.dataset.treeAction === 'rename') renameNode(found.node);
     else if (actionBtn.dataset.treeAction === 'delete') deleteNode(found.node);
+    else if (actionBtn.dataset.treeAction === 'newFile') createFileInFolder(found.node);
+    else if (actionBtn.dataset.treeAction === 'newFolder') createFolderInFolder(found.node);
     return;
   }
   onTreeActivate(id);
